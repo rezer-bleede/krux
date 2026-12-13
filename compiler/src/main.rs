@@ -1,0 +1,259 @@
+mod codec;
+mod ir;
+mod lower;
+mod sexpr;
+
+use std::{
+    env,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("kruxc: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn llvm_bin(name: &str) -> PathBuf {
+    let prefix = env::var("KRUX_LLVM_PREFIX").unwrap_or_else(|_| "/opt/homebrew/opt/llvm".into());
+    Path::new(&prefix).join("bin").join(name)
+}
+
+fn run_tool(name: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new(llvm_bin(name));
+    cmd.args(args);
+    if let Some(input) = input {
+        use std::io::Write;
+        let mut child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run {name}: {e}"))?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "{name} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let out = cmd.output().map_err(|e| format!("cannot run {name}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn load_program(path: &str, json: bool) -> Result<ir::Program, String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let sexps = sexpr::parse(&src)?;
+    let mut program = ir::parse_program(&sexps)?;
+    match ir::check(&mut program) {
+        Ok(()) => Ok(program),
+        Err(errors) => {
+            if json {
+                let items = errors
+                    .iter()
+                    .map(|e| format!("{{\"message\":{}}}", json_string(e)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Err(format!("{{\"errors\":[{items}]}}"))
+            } else {
+                Err(format!("type errors:\n  {}", errors.join("\n  ")))
+            }
+        }
+    }
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_out(path: Option<&str>, data: &[u8]) -> Result<(), String> {
+    match path {
+        Some(p) => fs::write(p, data).map_err(|e| format!("{p}: {e}")),
+        None => {
+            use std::io::Write;
+            std::io::stdout().write_all(data).map_err(|e| e.to_string())
+        }
+    }
+}
+
+fn mlir_and_llvm(program: &ir::Program) -> Result<(String, String), String> {
+    let mlir = lower::lower_to_mlir(program)?;
+    let optimized = run_tool(
+        "mlir-opt",
+        &[
+            "--verify-each",
+            "--canonicalize",
+            "--cse",
+            "--convert-scf-to-cf",
+            "--convert-func-to-llvm",
+            "--convert-cf-to-llvm",
+            "--convert-arith-to-llvm",
+            "--reconcile-unrealized-casts",
+        ],
+        Some(&mlir),
+    )?;
+    let llvm = run_tool("mlir-translate", &["--mlir-to-llvmir"], Some(&optimized))?;
+    Ok((mlir, llvm))
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().collect();
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    let positional: Vec<&str> = args
+        .iter()
+        .skip(2)
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let flag = |name: &str| -> Option<&str> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .map(String::as_str)
+    };
+    let json = args.iter().any(|a| a == "--json");
+    let input = positional.first().copied().ok_or("missing input file")?;
+
+    match cmd {
+        "assemble" => {
+            let program = load_program(input, json)?;
+            write_out(flag("-o"), &codec::encode(&program))?;
+        }
+        "disassemble" => {
+            let bytes = fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+            let program = codec::decode(&bytes)?;
+            let sexps = ir::to_sexps(&program);
+            write_out(flag("-o"), sexpr::print_program(&sexps).as_bytes())?;
+        }
+        "check" => {
+            let program = load_program(input, json)?;
+            if json {
+                println!("{{\"ok\":true,\"functions\":{}}}", program.functions.len());
+            } else {
+                println!("ok: {} function(s)", program.functions.len());
+            }
+        }
+        "emit-mlir" => {
+            let program = load_program(input, json)?;
+            let mlir = lower::lower_to_mlir(&program)?;
+            write_out(flag("-o"), mlir.as_bytes())?;
+        }
+        "emit-llvm" => {
+            let program = load_program(input, json)?;
+            let (_, llvm) = mlir_and_llvm(&program)?;
+            write_out(flag("-o"), llvm.as_bytes())?;
+        }
+        "build" => {
+            let program = load_program(input, json)?;
+            let (_, llvm) = mlir_and_llvm(&program)?;
+            let output = flag("-o").ok_or("build needs -o <file>")?;
+            let object = args.iter().any(|a| a == "--object");
+            let mut clang = Command::new(llvm_bin("clang"));
+            clang.arg(if object { "-c" } else { "-o" });
+            if !object {
+                clang.arg(output);
+            }
+            clang
+                .args(["-O3", "-march=native", "-x", "ir", "-"])
+                .stdin(std::process::Stdio::piped());
+            if object {
+                clang.arg("-o").arg(output);
+            }
+            use std::io::Write;
+            let mut child = clang.spawn().map_err(|e| format!("clang: {e}"))?;
+            child.stdin.take().unwrap().write_all(llvm.as_bytes()).map_err(|e| e.to_string())?;
+            let status = child.wait().map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("clang failed".into());
+            }
+        }
+        other => return Err(format!("unknown command {other:?}")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> &'static str {
+        "(module (fn dot ((a (ptr f32 noalias)) (b (ptr f32 noalias)) (n i64)) f32 \
+         (effects pure) ((var s f32 (f32 0)) \
+         (for i i64 0 n 1 ((set s (fadd s (fmul (load f32 a i) (load f32 b i)))))) \
+         (ret s))))"
+    }
+
+    fn checked_program() -> ir::Program {
+        let sexps = sexpr::parse(sample()).unwrap();
+        let mut program = ir::parse_program(&sexps).unwrap();
+        ir::check(&mut program).unwrap();
+        program
+    }
+
+    #[test]
+    fn sexpr_roundtrip() {
+        let sexps = sexpr::parse(sample()).unwrap();
+        let text = sexpr::print_program(&sexps);
+        assert_eq!(sexpr::parse(&text).unwrap(), sexps);
+    }
+
+    #[test]
+    fn binary_roundtrip() {
+        let program = checked_program();
+        let bytes = codec::encode(&program);
+        assert_eq!(&bytes[0..4], b"KXIR");
+        let decoded = codec::decode(&bytes).unwrap();
+        assert_eq!(decoded, program);
+    }
+
+    #[test]
+    fn canonical_text_roundtrip() {
+        let program = checked_program();
+        let sexps = ir::to_sexps(&program);
+        let text = sexpr::print_program(&sexps);
+        let mut reparsed = ir::parse_program(&sexpr::parse(&text).unwrap()).unwrap();
+        ir::check(&mut reparsed).unwrap();
+        assert_eq!(reparsed, program);
+    }
+
+    #[test]
+    fn layout_validation() {
+        let src = "(module (struct P ((x f32 0) (y f32 2)) (size 8) (align 4)))";
+        let sexps = sexpr::parse(src).unwrap();
+        let mut program = ir::parse_program(&sexps).unwrap();
+        assert!(ir::check(&mut program).is_err());
+    }
+
+    #[test]
+    fn lower_to_valid_mlir() {
+        let program = checked_program();
+        let mlir = lower::lower_to_mlir(&program).unwrap();
+        assert!(mlir.contains("func.func @dot"));
+    }
+}

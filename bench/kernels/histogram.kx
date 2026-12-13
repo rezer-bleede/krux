@@ -1,0 +1,8 @@
+(module
+  (fn histogram ((data (ptr u8 noalias)) (hist (ptr u32 mayalias)) (n i64)) unit
+    (effects write)
+    ((for i i64 0 n 1
+       ((var b u32 (cast u32 (load u8 data i)))
+        (var h u32 (load u32 hist b))
+        (store hist b (uadd h (u32 1)))))
+     (ret))))

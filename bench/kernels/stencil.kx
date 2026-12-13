@@ -1,0 +1,9 @@
+(module
+  (fn stencil ((x (ptr f32 noalias)) (y (ptr f32 noalias)) (n i64)) unit
+    (effects write)
+    ((for i i64 1 (sub n 1) 1
+       ((store y i
+               (fmul (f32 0.33333334)
+                     (fadd (fadd (load f32 x (usub i 1)) (load f32 x i))
+                           (load f32 x (uadd i 1)))))))
+     (ret))))

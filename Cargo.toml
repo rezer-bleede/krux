@@ -1,0 +1,7 @@
+[workspace]
+members = ["compiler"]
+resolver = "3"
+
+[patch.crates-io]
+# Pinned fork: upstream 0.2.x hard-checks LLVM 18; this machine has MLIR 17.
+mlir-sys = { path = "vendor/mlir-sys" }

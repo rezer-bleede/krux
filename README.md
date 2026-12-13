@@ -1,2 +1,27 @@
 # krux
-A performance-first programming language authored by AI agents. Structured binary IR instead of text, proof-carrying code, explicit memory/layout/aliasing, and schedule-driven optimization targeting MLIR/LLVM. No readability goals.
+
+A performance-first programming language authored by AI agents. The canonical program is a
+versioned binary graph (`.kxir`); `.kx` S-expressions are the agent-facing assembler syntax.
+
+## Layout
+
+- `spec/core.md` — core IR, types, layout, effects/ownership/refinement placeholders
+- `compiler/` — parser, type checker, binary codec, MLIR lowering, CLI
+- `runtime/` — reserved for the future runtime
+- `tests/` — reserved for external golden tests (unit tests live in `compiler/src/main.rs`)
+- `bench/` — five kernels with C and Rust baselines and a shared timing driver
+- `docs/decisions.md`, `docs/milestones/` — design decisions and milestone reports
+
+## Build and test
+
+```sh
+cargo build
+cargo test
+./target/debug/kruxc check  bench/kernels/dot.kx
+./target/debug/kruxc emit-mlir bench/kernels/dot.kx -o /tmp/dot.mlir
+./target/debug/kruxc assemble bench/kernels/dot.kx -o /tmp/dot.kxir
+./target/debug/kruxc disassemble /tmp/dot.kxir -o /tmp/dot.roundtrip.kx
+python3 bench/run.py
+```
+
+Requires Rust stable (rustup) and Homebrew LLVM/MLIR 17. See `docs/decisions.md` for why.

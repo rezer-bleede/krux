@@ -1,0 +1,11 @@
+(module
+  (fn matmul ((a (ptr f32 noalias)) (b (ptr f32 noalias)) (c (ptr f32 noalias))) unit
+    (effects write)
+    ((for i i64 0 128 1
+       ((for j i64 0 128 1
+          ((var s f32 (f32 0))
+           (for k i64 0 128 1
+             ((set s (fadd s (fmul (load f32 a (uadd (umul k 128) i))
+                                  (load f32 b (uadd (umul k 128) j)))))))
+           (store c (uadd (umul i 128) j) s)))))
+     (ret))))

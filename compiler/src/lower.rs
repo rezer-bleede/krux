@@ -1,0 +1,754 @@
+//! KIR -> MLIR lowering via melior.
+
+use crate::ir::*;
+use melior::{
+    Context,
+    dialect::{DialectRegistry, arith, cf, func, llvm, scf},
+    ir::{
+        Block, Location, Module, Operation, Region, Type, Value, ValueLike,
+        attribute::{
+            FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute, StringAttribute,
+            TypeAttribute,
+        },
+        operation::OperationBuilder,
+        r#type::{FunctionType, IntegerType},
+    },
+    utility::register_all_dialects,
+};
+use std::collections::{HashMap, HashSet};
+
+pub struct Lowering<'c> {
+    ctx: &'c Context,
+    loc: Location<'c>,
+    program: &'c Program,
+    module: Module<'c>,
+}
+
+pub fn lower_to_mlir(program: &Program) -> Result<String, String> {
+    let registry = DialectRegistry::new();
+    register_all_dialects(&registry);
+    let context = Context::new();
+    context.append_dialect_registry(&registry);
+    context.load_all_available_dialects();
+    let loc = Location::unknown(&context);
+    let mut lowering = Lowering {
+        ctx: &context,
+        loc,
+        program,
+        module: Module::new(loc),
+    };
+    for f in &program.functions {
+        lowering.function(f)?;
+    }
+    if !lowering.module.as_operation().verify() {
+        return Err("generated MLIR failed verification".into());
+    }
+    Ok(lowering.module.as_operation().to_string())
+}
+
+impl<'c> Lowering<'c> {
+    fn ty(&self, ty: &Ty) -> Type<'c> {
+        match ty {
+            Ty::Bool => IntegerType::new(self.ctx, 1).into(),
+            Ty::Int { bits, .. } => IntegerType::new(self.ctx, *bits as u32).into(),
+            Ty::Float { bits: 32 } => Type::parse(self.ctx, "f32").unwrap(),
+            Ty::Float { bits: 64 } => Type::parse(self.ctx, "f64").unwrap(),
+            Ty::Float { .. } => Type::parse(self.ctx, "f16").unwrap(),
+            Ty::Ptr { .. } => llvm::r#type::opaque_pointer(self.ctx),
+            Ty::Array(t, n) => llvm::r#type::array(self.ty(t), *n as u32),
+            Ty::Struct(name) => {
+                let layout = self.program.layouts.iter().find(|l| l.name == *name).unwrap();
+                let mut fields = Vec::new();
+                let mut end = 0usize;
+                for f in &layout.fields {
+                    if f.offset > end {
+                        fields.push(llvm::r#type::array(
+                            IntegerType::new(self.ctx, 8).into(),
+                            (f.offset - end) as u32,
+                        ));
+                    }
+                    fields.push(self.ty(&f.ty));
+                    end = f.offset + f.ty.size();
+                }
+                if end < layout.size {
+                    fields.push(llvm::r#type::array(
+                        IntegerType::new(self.ctx, 8).into(),
+                        (layout.size - end) as u32,
+                    ));
+                }
+                llvm::r#type::r#struct(self.ctx, &fields, true)
+            }
+            Ty::Unit | Ty::Unknown => llvm::r#type::void(self.ctx),
+        }
+    }
+
+    fn index_ty(&self) -> Type<'c> {
+        Type::index(self.ctx)
+    }
+
+    fn constant<'s, 'b>(&'s self, block: &'b Block<'c>, ty: &Ty, v: i128) -> Value<'c, 'b> {
+        let t = self.ty(ty);
+        let op = arith::constant(
+            self.ctx,
+            IntegerAttribute::new(v as i64, t).into(),
+            self.loc,
+        );
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn fconstant<'s, 'b>(&'s self, block: &'b Block<'c>, ty: &Ty, v: f64) -> Value<'c, 'b> {
+        let t = self.ty(ty);
+        let op = arith::constant(self.ctx, FloatAttribute::new(self.ctx, v, t).into(), self.loc);
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn assert(&self, block: &Block<'c>, cond: Value<'c, '_>, msg: &str) {
+        block.append_operation(cf::assert(self.ctx, cond, msg, self.loc));
+    }
+
+    fn load_var<'a, 'b>(
+        &self,
+        block: &'b Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        name: &str,
+        ty: &Ty,
+    ) -> Value<'c, 'b> {
+        let ptr = env[name];
+        let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
+            ty.align() as i64,
+            IntegerType::new(self.ctx, 64).into(),
+        )));
+        block
+            .append_operation(llvm::load(self.ctx, ptr, self.ty(ty), self.loc, opts))
+            .result(0)
+            .unwrap()
+            .into()
+    }
+
+    fn store_var<'a>(
+        &self,
+        block: &Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        name: &str,
+        value: Value<'c, '_>,
+        ty: &Ty,
+    ) {
+        let ptr = env[name];
+        let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
+            ty.align() as i64,
+            IntegerType::new(self.ctx, 64).into(),
+        )));
+        block.append_operation(llvm::store(self.ctx, value, ptr, self.loc, opts));
+    }
+
+    fn function(&mut self, f: &Function) -> Result<(), String> {
+        let mut param_types = Vec::new();
+        for (_, ty) in &f.params {
+            param_types.push(self.ty(ty));
+        }
+        let result_ty = self.ty(&f.ret);
+        let fn_type = if f.ret == Ty::Unit {
+            FunctionType::new(self.ctx, &param_types, &[]).into()
+        } else {
+            FunctionType::new(self.ctx, &param_types, &[result_ty]).into()
+        };
+
+        // Hoist every local into an alloca in the entry block so nested regions can share one env.
+        let mut locals: Vec<(String, Ty)> = Vec::new();
+        let mut seen = HashSet::new();
+        collect_locals(&f.body, &mut locals, &mut seen);
+        for (name, ty) in &f.params {
+            if seen.insert(name.clone()) {
+                locals.push((name.clone(), ty.clone()));
+            }
+        }
+
+        let block = Block::new(
+            &param_types
+                .iter()
+                .map(|t| (*t, self.loc))
+                .collect::<Vec<_>>(),
+        );
+        let mut env: HashMap<String, Value<'c, '_>> = HashMap::new();
+
+        let one = self.constant(&block, &Ty::int(64, true), 1);
+        for (name, ty) in &locals {
+            let elem = self.ty(ty);
+            if matches!(ty, Ty::Unit) {
+                continue;
+            }
+            let opts = llvm::AllocaOptions::new()
+                .elem_type(Some(TypeAttribute::new(elem)))
+                .align(Some(IntegerAttribute::new(
+                    ty.align() as i64,
+                    IntegerType::new(self.ctx, 64).into(),
+                )));
+            let ptr: Value<'c, '_> = block
+                .append_operation(llvm::alloca(self.ctx, one, llvm::r#type::opaque_pointer(self.ctx), self.loc, opts))
+                .result(0)
+                .unwrap()
+                .into();
+            env.insert(name.clone(), ptr);
+        }
+        for (i, (name, ty)) in f.params.iter().enumerate() {
+            let arg: Value<'c, '_> = block.argument(i).unwrap().into();
+            self.store_var(&block, &env, name, arg, ty);
+        }
+
+        self.stmts(&block, &env, &f.body);
+
+        let mut region = Region::new();
+        region.append_block(block);
+        self.module.body().append_operation(func::func(
+            self.ctx,
+            StringAttribute::new(self.ctx, &f.name),
+            TypeAttribute::new(fn_type),
+            region,
+            &[],
+            self.loc,
+        ));
+        Ok(())
+    }
+
+    fn stmts<'a>(
+        &self,
+        block: &Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        stmts: &[Stmt],
+    ) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Var { name, ty, init } => {
+                    let v = self.expr(block, env, init);
+                    self.store_var(block, env, name, v, ty);
+                }
+                Stmt::Set { name, expr } => {
+                    let v = self.expr(block, env, expr);
+                    let ty = expr.ty.clone();
+                    self.store_var(block, env, name, v, &ty);
+                }
+                Stmt::If { cond, then, els } => {
+                    let c = self.expr(block, env, cond);
+                    let then_region = self.region(env, then, &[]);
+                    let else_region = self.region(env, els, &[]);
+                    block.append_operation(scf::r#if(c, &[], then_region, else_region, self.loc));
+                }
+                Stmt::For { name, start, end, step, body } => {
+                    let i64ty = Ty::int(64, true);
+                    let s = self.expr(block, env, start);
+                    let e = self.expr(block, env, end);
+                    let st = self.expr(block, env, step);
+                    let cast = |v: Value<'c, '_>| -> Value<'c, '_> {
+                        // The loop bounds are i64; scf.for needs index.
+                        let op = OperationBuilder::new("arith.index_cast", self.loc)
+                            .add_operands(&[v])
+                            .add_results(&[self.index_ty()])
+                            .build()
+                            .expect("index_cast");
+                        block.append_operation(op).result(0).unwrap().into()
+                    };
+                    let s = cast(s);
+                    let e = cast(e);
+                    let st = cast(st);
+                    let loop_block = Block::new(&[(self.index_ty(), self.loc)]);
+                    {
+                        let iv: Value<'c, '_> = loop_block.argument(0).unwrap().into();
+                        let cast_op = OperationBuilder::new("arith.index_cast", self.loc)
+                            .add_operands(&[iv])
+                            .add_results(&[self.ty(&i64ty)])
+                            .build()
+                            .expect("index_cast");
+                        let iv_i64: Value<'c, '_> = loop_block
+                            .append_operation(cast_op)
+                            .result(0)
+                            .unwrap()
+                            .into();
+                        self.store_var(&loop_block, env, name, iv_i64, &i64ty);
+                        self.stmts(&loop_block, env, body);
+                        loop_block.append_operation(scf::r#yield(&[], self.loc));
+                    }
+                    let mut region = Region::new();
+                    region.append_block(loop_block);
+                    block.append_operation(scf::r#for(s, e, st, region, self.loc));
+                }
+                Stmt::While { cond, body } => {
+                    // Lower a while loop to scf.while with no carried values.
+                    let before = Block::new(&[]);
+                    let after = Block::new(&[]);
+                    {
+                        let c = self.expr(&before, env, cond);
+                        before.append_operation(scf::condition(c, &[], self.loc));
+                    }
+                    {
+                        self.stmts(&after, env, body);
+                        after.append_operation(scf::r#yield(&[], self.loc));
+                    }
+                    let mut before_region = Region::new();
+                    before_region.append_block(before);
+                    let mut after_region = Region::new();
+                    after_region.append_block(after);
+                    block.append_operation(scf::r#while(&[], &[], before_region, after_region, self.loc));
+                }
+                Stmt::Store { ptr, idx, value, len } => {
+                    let elem = value.ty.clone();
+                    if let Some(l) = len {
+                        let lv = self.expr(block, env, l);
+                        let iv = self.expr(block, env, idx);
+                        let cond = arith::cmpi(
+                            self.ctx,
+                            arith::CmpiPredicate::Ult,
+                            iv,
+                            lv,
+                            self.loc,
+                        );
+                        let cond = block.append_operation(cond).result(0).unwrap().into();
+                        self.assert(block, cond, "krux: out of bounds store");
+                    }
+                    self.do_store(block, env, ptr, idx, value, &elem);
+                }
+                Stmt::Ret(v) => {
+                    let vals: Vec<Value<'c, '_>> = match v {
+                        Some(e) => vec![self.expr(block, env, e)],
+                        None => Vec::new(),
+                    };
+                    block.append_operation(func::r#return(&vals, self.loc));
+                }
+                Stmt::Expr(e) => {
+                    self.expr(block, env, e);
+                }
+            }
+        }
+    }
+
+    fn region<'a>(
+        &self,
+        env: &HashMap<String, Value<'c, 'a>>,
+        stmts: &[Stmt],
+        args: &[(Type<'c>, Location<'c>)],
+    ) -> Region<'c> {
+        let block = Block::new(args);
+        self.stmts(&block, env, stmts);
+        block.append_operation(scf::r#yield(&[], self.loc));
+        let mut region = Region::new();
+        region.append_block(block);
+        region
+    }
+
+    fn do_store<'a>(
+        &self,
+        block: &Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        ptr: &Expr,
+        idx: &Expr,
+        value: &Expr,
+        elem: &Ty,
+    ) {
+        let addr = self.address(block, env, ptr, idx, elem);
+        let v = self.expr(block, env, value);
+        let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
+            elem.align() as i64,
+            IntegerType::new(self.ctx, 64).into(),
+        )));
+        block.append_operation(llvm::store(self.ctx, v, addr, self.loc, opts));
+    }
+
+    fn address<'x, 'a>(
+        &self,
+        block: &'x Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        ptr: &Expr,
+        idx: &Expr,
+        elem: &Ty,
+    ) -> Value<'c, 'x> {
+        let base = self.expr(block, env, ptr);
+        let iv = self.expr(block, env, idx);
+        let op = llvm::get_element_ptr_dynamic::<1>(
+            self.ctx,
+            base,
+            &[iv],
+            self.ty(elem),
+            llvm::r#type::opaque_pointer(self.ctx),
+            self.loc,
+        );
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn expr<'a, 'b>(
+        &self,
+        block: &'b Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        e: &Expr,
+    ) -> Value<'c, 'b> {
+        match &e.kind {
+            ExprKind::Int(v) => self.constant(block, &e.ty, *v),
+            ExprKind::Float(v) => self.fconstant(block, &e.ty, *v),
+            ExprKind::Bool(v) => self.constant(block, &Ty::Bool, *v as i128),
+            ExprKind::Var(name) => self.load_var(block, env, name, &e.ty),
+            ExprKind::Cast(ty, inner) => {
+                let v = self.expr(block, env, inner);
+                let t = self.ty(ty);
+                let src = &inner.ty;
+                let name = match (src, ty) {
+                    (Ty::Int { bits: sb, .. }, Ty::Int { bits: db, .. }) => {
+                        if db < sb { "arith.trunci" }
+                        else if matches!(src, Ty::Int { signed: true, .. }) { "arith.extsi" }
+                        else { "arith.extui" }
+                    }
+                    (Ty::Int { signed: true, .. }, Ty::Float { .. }) => "arith.sitofp",
+                    (Ty::Int { .. }, Ty::Float { .. }) => "arith.uitofp",
+                    (Ty::Float { .. }, Ty::Int { signed: true, .. }) => "arith.fptosi",
+                    (Ty::Float { .. }, Ty::Int { .. }) => "arith.fptoui",
+                    (Ty::Float { bits: 64 }, Ty::Float { bits: 32 }) => "arith.truncf",
+                    (Ty::Float { bits: 32 }, Ty::Float { bits: 64 }) => "arith.extf",
+                    _ => "arith.bitcast",
+                };
+                let op = OperationBuilder::new(name, self.loc)
+                    .add_operands(&[v])
+                    .add_results(&[t])
+                    .build()
+                    .expect("cast");
+                block.append_operation(op).result(0).unwrap().into()
+            }
+            ExprKind::Cmp(pred, a, b) => {
+                let lhs = self.expr(block, env, a);
+                let rhs = self.expr(block, env, b);
+                let p = if is_float_cmp(*pred) {
+                    arith::CmpfPredicate::Olt as i64
+                } else {
+                    int_cmp_pred(*pred) as i64
+                };
+                let name = if is_float_cmp(*pred) { "arith.cmpf" } else { "arith.cmpi" };
+                let op = OperationBuilder::new(name, self.loc)
+                    .add_attributes(&[(
+                        melior::ir::Identifier::new(self.ctx, "predicate"),
+                        IntegerAttribute::new(p, IntegerType::new(self.ctx, 64).into()).into(),
+                    )])
+                    .add_operands(&[lhs, rhs])
+                    .add_results(&[IntegerType::new(self.ctx, 1).into()])
+                    .build()
+                    .expect("cmp");
+                block.append_operation(op).result(0).unwrap().into()
+            }
+            ExprKind::Bin(op, checked, a, b) => {
+                self.bin(block, env, *op, *checked, a, b, &e.ty)
+            }
+            ExprKind::Load { elem, ptr, idx, len } => {
+                if let Some(l) = len {
+                    let iv = self.expr(block, env, idx);
+                    let lv = self.expr(block, env, l);
+                    let cond: Value<'c, '_> = block
+                        .append_operation(arith::cmpi(
+                            self.ctx,
+                            arith::CmpiPredicate::Ult,
+                            iv,
+                            lv,
+                            self.loc,
+                        ))
+                        .result(0)
+                        .unwrap()
+                        .into();
+                    self.assert(block, cond, "krux: out of bounds load");
+                }
+                let addr = self.address(block, env, ptr, idx, elem);
+                let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
+                    elem.align() as i64,
+                    IntegerType::new(self.ctx, 64).into(),
+                )));
+                block
+                    .append_operation(llvm::load(self.ctx, addr, self.ty(elem), self.loc, opts))
+                    .result(0)
+                    .unwrap()
+                    .into()
+            }
+            ExprKind::Call(name, args) => {
+                let vals: Vec<Value<'c, '_>> = args.iter().map(|a| self.expr(block, env, a)).collect();
+                let results = if e.ty == Ty::Unit {
+                    Vec::new()
+                } else {
+                    vec![self.ty(&e.ty)]
+                };
+                let callee = FlatSymbolRefAttribute::new(self.ctx, name);
+                let op = func::call(self.ctx, callee, &vals, &results, self.loc);
+                let op = block.append_operation(op);
+                if results.is_empty() {
+                    self.constant(block, &Ty::int(64, true), 0)
+                } else {
+                    op.result(0).unwrap().into()
+                }
+            }
+        }
+    }
+
+    fn bin<'a, 'b>(
+        &self,
+        block: &'b Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        op: BinOp,
+        checked: bool,
+        a: &Expr,
+        b: &Expr,
+        ty: &Ty,
+    ) -> Value<'c, 'b> {
+        let lhs = self.expr(block, env, a);
+        let rhs = self.expr(block, env, b);
+        let t = self.ty(ty);
+        let signed = matches!(ty, Ty::Int { signed: true, .. });
+        let int_op = |name: &str, op: Operation<'c>| -> Value<'c, 'b> {
+            if !checked {
+                let o = OperationBuilder::new(name, self.loc)
+                    .add_operands(&[lhs, rhs])
+                    .add_results(&[t])
+                    .add_attributes(&[(
+                        melior::ir::Identifier::new(self.ctx, "overflow"),
+                        IntegerAttribute::new(3, IntegerType::new(self.ctx, 64).into()).into(),
+                    )])
+                    .build()
+                    .expect("arith op");
+                block.append_operation(o).result(0).unwrap().into()
+            } else {
+                block.append_operation(op).result(0).unwrap().into()
+            }
+        };
+        let simple = |name: &str| -> Value<'c, 'b> {
+            let o = OperationBuilder::new(name, self.loc)
+                .add_operands(&[lhs, rhs])
+                .add_results(&[t])
+                .build()
+                .expect("arith op");
+            block.append_operation(o).result(0).unwrap().into()
+        };
+        match op {
+            BinOp::FAdd => simple("arith.addf"),
+            BinOp::FSub => simple("arith.subf"),
+            BinOp::FMul => simple("arith.mulf"),
+            BinOp::FDiv => simple("arith.divf"),
+            BinOp::Add => {
+                if checked {
+                    self.extended(block, lhs, rhs, t, signed, true)
+                } else {
+                    int_op("arith.addi", arith::addi(lhs, rhs, self.loc))
+                }
+            }
+            BinOp::Sub => {
+                if checked {
+                    let result: Value<'c, '_> = simple("arith.subi");
+                    if signed {
+                        // Signed overflow: (a^b) & (a^result) has its sign bit set.
+                        let ab: Value<'c, '_> = self.binary_op(block, "arith.xori", lhs, rhs, t);
+                        let ar: Value<'c, '_> = self.binary_op(block, "arith.xori", lhs, result, t);
+                        let and: Value<'c, '_> = self.binary_op(block, "arith.andi", ab, ar, t);
+                        let zero = self.constant(block, ty, 0);
+                        let overflow: Value<'c, '_> = block
+                            .append_operation(arith::cmpi(
+                                self.ctx,
+                                arith::CmpiPredicate::Slt,
+                                and,
+                                zero,
+                                self.loc,
+                            ))
+                            .result(0)
+                            .unwrap()
+                            .into();
+                        let ok: Value<'c, '_> = self.eq_zero(block, overflow);
+                        self.assert(block, ok, "krux: integer overflow");
+                    } else {
+                        let ok: Value<'c, '_> = block
+                            .append_operation(arith::cmpi(
+                                self.ctx,
+                                arith::CmpiPredicate::Ule,
+                                rhs,
+                                lhs,
+                                self.loc,
+                            ))
+                            .result(0)
+                            .unwrap()
+                            .into();
+                        self.assert(block, ok, "krux: integer overflow");
+                    }
+                    result
+                } else {
+                    int_op("arith.subi", arith::subi(lhs, rhs, self.loc))
+                }
+            }
+            BinOp::Mul => {
+                if checked {
+                    self.extended(block, lhs, rhs, t, signed, false)
+                } else {
+                    int_op("arith.muli", arith::muli(lhs, rhs, self.loc))
+                }
+            }
+            BinOp::Div => {
+                if checked {
+                    let zero = self.constant(block, ty, 0);
+                    let pred = if signed {
+                        arith::CmpiPredicate::Ne
+                    } else {
+                        arith::CmpiPredicate::Ne
+                    };
+                    let c: Value<'c, '_> = block
+                        .append_operation(arith::cmpi(self.ctx, pred, rhs, zero, self.loc))
+                        .result(0)
+                        .unwrap()
+                        .into();
+                    self.assert(block, c, "krux: division by zero");
+                }
+                if signed {
+                    simple("arith.divsi")
+                } else {
+                    simple("arith.divui")
+                }
+            }
+            BinOp::Rem => {
+                if checked {
+                    let zero = self.constant(block, ty, 0);
+                    let c: Value<'c, '_> = block
+                        .append_operation(arith::cmpi(self.ctx, arith::CmpiPredicate::Ne, rhs, zero, self.loc))
+                        .result(0)
+                        .unwrap()
+                        .into();
+                    self.assert(block, c, "krux: remainder by zero");
+                }
+                if signed {
+                    simple("arith.remsi")
+                } else {
+                    simple("arith.remui")
+                }
+            }
+            BinOp::And => simple("arith.andi"),
+            BinOp::Or => simple("arith.ori"),
+            BinOp::Xor => simple("arith.xori"),
+            BinOp::Shl => {
+                if checked {
+                    let bits = self.constant(block, ty, (ty.size() * 8) as i128);
+                    let c: Value<'c, '_> = block
+                        .append_operation(arith::cmpi(self.ctx, arith::CmpiPredicate::Ult, rhs, bits, self.loc))
+                        .result(0)
+                        .unwrap()
+                        .into();
+                    self.assert(block, c, "krux: shift too large");
+                }
+                simple("arith.shli")
+            }
+            BinOp::Shr => {
+                if checked {
+                    let bits = self.constant(block, ty, (ty.size() * 8) as i128);
+                    let c: Value<'c, '_> = block
+                        .append_operation(arith::cmpi(self.ctx, arith::CmpiPredicate::Ult, rhs, bits, self.loc))
+                        .result(0)
+                        .unwrap()
+                        .into();
+                    self.assert(block, c, "krux: shift too large");
+                }
+                if signed {
+                    simple("arith.shrsi")
+                } else {
+                    simple("arith.shrui")
+                }
+            }
+        }
+    }
+
+    fn binary_op<'x>(
+        &self,
+        block: &'x Block<'c>,
+        name: &str,
+        a: Value<'c, '_>,
+        b: Value<'c, '_>,
+        t: Type<'c>,
+    ) -> Value<'c, 'x> {
+        let op = OperationBuilder::new(name, self.loc)
+            .add_operands(&[a, b])
+            .add_results(&[t])
+            .build()
+            .expect("binary op");
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn eq_zero<'x>(&self, block: &'x Block<'c>, value: Value<'c, '_>) -> Value<'c, 'x> {
+        let zero = self.constant(block, &Ty::Bool, 0);
+        block
+            .append_operation(arith::cmpi(
+                self.ctx,
+                arith::CmpiPredicate::Eq,
+                value,
+                zero,
+                self.loc,
+            ))
+            .result(0)
+            .unwrap()
+            .into()
+    }
+
+    fn extended<'x>(
+        &self,
+        block: &'x Block<'c>,
+        lhs: Value<'c, '_>,
+        rhs: Value<'c, '_>,
+        t: Type<'c>,
+        signed: bool,
+        add: bool,
+    ) -> Value<'c, 'x> {
+        let name = match (add, signed) {
+            (true, true) => "arith.addsi_extended",
+            (true, false) => "arith.addui_extended",
+            (false, true) => "arith.mulsi_extended",
+            (false, false) => "arith.mului_extended",
+        };
+        let op = OperationBuilder::new(name, self.loc)
+            .add_operands(&[lhs, rhs])
+            .add_results(&[t, IntegerType::new(self.ctx, 1).into()])
+            .build()
+            .expect("extended arithmetic");
+        let result = block.append_operation(op);
+        let value: Value<'c, 'x> = result.result(0).unwrap().into();
+        let overflow: Value<'c, 'x> = result.result(1).unwrap().into();
+        let ok = self.eq_zero(block, overflow);
+        self.assert(block, ok, "krux: integer overflow");
+        value
+    }
+}
+
+fn collect_locals(stmts: &[Stmt], out: &mut Vec<(String, Ty)>, seen: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Var { name, ty, .. } => {
+                if seen.insert(name.clone()) {
+                    out.push((name.clone(), ty.clone()));
+                }
+            }
+            Stmt::If { then, els, .. } => {
+                collect_locals(then, out, seen);
+                collect_locals(els, out, seen);
+            }
+            Stmt::For { name, body, .. } => {
+                if seen.insert(name.clone()) {
+                    out.push((name.clone(), Ty::int(64, true)));
+                }
+                collect_locals(body, out, seen);
+            }
+            Stmt::While { body, .. } => collect_locals(body, out, seen),
+            _ => {}
+        }
+    }
+}
+
+fn is_float_cmp(op: CmpOp) -> bool {
+    matches!(op, CmpOp::FLt | CmpOp::FLe | CmpOp::FGt | CmpOp::FGe | CmpOp::FEq | CmpOp::FNe)
+}
+
+fn int_cmp_pred(op: CmpOp) -> arith::CmpiPredicate {
+    match op {
+        CmpOp::Lt => arith::CmpiPredicate::Slt,
+        CmpOp::Le => arith::CmpiPredicate::Sle,
+        CmpOp::Gt => arith::CmpiPredicate::Sgt,
+        CmpOp::Ge => arith::CmpiPredicate::Sge,
+        CmpOp::Eq => arith::CmpiPredicate::Eq,
+        CmpOp::Ne => arith::CmpiPredicate::Ne,
+        CmpOp::FLt => arith::CmpiPredicate::Ult,
+        CmpOp::FLe => arith::CmpiPredicate::Ule,
+        CmpOp::FGt => arith::CmpiPredicate::Ugt,
+        CmpOp::FGe => arith::CmpiPredicate::Uge,
+        CmpOp::FEq => arith::CmpiPredicate::Eq,
+        CmpOp::FNe => arith::CmpiPredicate::Ne,
+    }
+}

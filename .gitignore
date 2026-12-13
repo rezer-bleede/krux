@@ -1,0 +1,7 @@
+/target/
+compiler/target/
+bench/build/
+*.o
+*.ll
+*.mlir
+*.kxir

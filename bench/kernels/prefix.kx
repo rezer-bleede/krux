@@ -1,0 +1,9 @@
+(module
+  (fn prefix ((x (ptr f32 noalias)) (out (ptr f32 noalias)) (n i64)) unit
+    (effects write)
+    ((var s f32 (f32 0))
+     (for i i64 0 n 1
+       ((var v f32 (load f32 x i))
+        (store out i s)
+        (set s (fadd s v))))
+     (ret))))
