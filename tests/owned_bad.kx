@@ -1,0 +1,8 @@
+(module
+  (fn sink ((p (ptr f32 noalias))) unit (effects io) ((ret)))
+  (fn bad ((p (ptr f32 noalias))) unit
+    (effects io)
+    (owned p)
+    ((call sink p)
+     (call sink p)
+     (ret))))

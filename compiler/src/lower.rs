@@ -55,7 +55,7 @@ impl<'c> Lowering<'c> {
             Ty::Float { bits: 64 } => Type::parse(self.ctx, "f64").unwrap(),
             Ty::Float { .. } => Type::parse(self.ctx, "f16").unwrap(),
             Ty::Ptr { .. } => llvm::r#type::opaque_pointer(self.ctx),
-            Ty::Array(t, n) => llvm::r#type::array(self.ty(t), *n as u32),
+            Ty::Array { inner, len, .. } => llvm::r#type::array(self.ty(inner), *len as u32),
             Ty::Struct(name) => {
                 let layout = self.program.layouts.iter().find(|l| l.name == *name).unwrap();
                 let mut fields = Vec::new();
@@ -84,6 +84,16 @@ impl<'c> Lowering<'c> {
 
     fn index_ty(&self) -> Type<'c> {
         Type::index(self.ctx)
+    }
+
+    fn access_align(&self, ptr: &Expr, elem: &Ty) -> usize {
+        match &ptr.ty {
+            Ty::Ptr { inner, .. } => match &**inner {
+                Ty::Array { align, .. } => *align,
+                _ => elem.align(),
+            },
+            _ => elem.align(),
+        }
     }
 
     fn constant<'s, 'b>(&'s self, block: &'b Block<'c>, ty: &Ty, v: i128) -> Value<'c, 'b> {
@@ -346,7 +356,7 @@ impl<'c> Lowering<'c> {
         let addr = self.address(block, env, ptr, idx, elem);
         let v = self.expr(block, env, value);
         let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
-            elem.align() as i64,
+            self.access_align(ptr, elem) as i64,
             IntegerType::new(self.ctx, 64).into(),
         )));
         block.append_operation(llvm::store(self.ctx, v, addr, self.loc, opts));
@@ -361,16 +371,55 @@ impl<'c> Lowering<'c> {
         elem: &Ty,
     ) -> Value<'c, 'x> {
         let base = self.expr(block, env, ptr);
-        let iv = self.expr(block, env, idx);
-        let op = llvm::get_element_ptr_dynamic::<1>(
-            self.ctx,
-            base,
-            &[iv],
-            self.ty(elem),
-            llvm::r#type::opaque_pointer(self.ctx),
-            self.loc,
-        );
-        block.append_operation(op).result(0).unwrap().into()
+        let mut iv = self.expr(block, env, idx);
+        let stride = match &ptr.ty {
+            Ty::Ptr { inner, .. } => match &**inner {
+                Ty::Array { stride, .. } => *stride,
+                _ => elem.size(),
+            },
+            _ => elem.size(),
+        };
+        if stride != elem.size() {
+            // SoA/explicit-stride arrays: address as bytes at index * stride.
+            if idx.ty.size() * 8 < 64 {
+                let name = if matches!(idx.ty, Ty::Int { signed: true, .. }) {
+                    "arith.extsi"
+                } else {
+                    "arith.extui"
+                };
+                let op = OperationBuilder::new(name, self.loc)
+                    .add_operands(&[iv])
+                    .add_results(&[self.ty(&Ty::int(64, true))])
+                    .build()
+                    .expect("index extension");
+                iv = block.append_operation(op).result(0).unwrap().into();
+            }
+            let scale = self.constant(block, &Ty::int(64, true), stride as i128);
+            let byte_offset: Value<'c, '_> = block
+                .append_operation(arith::muli(iv, scale, self.loc))
+                .result(0)
+                .unwrap()
+                .into();
+            let op = llvm::get_element_ptr_dynamic::<1>(
+                self.ctx,
+                base,
+                &[byte_offset],
+                IntegerType::new(self.ctx, 8).into(),
+                llvm::r#type::opaque_pointer(self.ctx),
+                self.loc,
+            );
+            block.append_operation(op).result(0).unwrap().into()
+        } else {
+            let op = llvm::get_element_ptr_dynamic::<1>(
+                self.ctx,
+                base,
+                &[iv],
+                self.ty(elem),
+                llvm::r#type::opaque_pointer(self.ctx),
+                self.loc,
+            );
+            block.append_operation(op).result(0).unwrap().into()
+        }
     }
 
     fn expr<'a, 'b>(
@@ -451,7 +500,7 @@ impl<'c> Lowering<'c> {
                 }
                 let addr = self.address(block, env, ptr, idx, elem);
                 let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
-                    elem.align() as i64,
+                    self.access_align(ptr, elem) as i64,
                     IntegerType::new(self.ctx, 64).into(),
                 )));
                 block

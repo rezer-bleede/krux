@@ -3,7 +3,7 @@
 use crate::ir::*;
 
 const MAGIC: &[u8; 4] = b"KXIR";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 
 struct Writer(Vec<u8>);
 
@@ -80,7 +80,7 @@ fn ty_tag(ty: &Ty) -> u8 {
         Ty::Int { .. } => 3,
         Ty::Float { .. } => 4,
         Ty::Ptr { .. } => 5,
-        Ty::Array(..) => 6,
+        Ty::Array { .. } => 6,
         Ty::Struct(_) => 7,
     }
 }
@@ -97,9 +97,11 @@ fn write_ty(w: &mut Writer, ty: &Ty) {
             write_ty(w, inner);
             w.u8((*alias == Alias::Noalias) as u8);
         }
-        Ty::Array(t, n) => {
-            write_ty(w, t);
-            w.u64(*n as u64);
+        Ty::Array { inner, len, stride, align } => {
+            write_ty(w, inner);
+            w.u64(*len as u64);
+            w.u64(*stride as u64);
+            w.u64(*align as u64);
         }
         Ty::Struct(name) => w.str(name),
         _ => {}
@@ -125,7 +127,12 @@ fn read_ty(r: &mut Reader) -> Result<Ty, String> {
             };
             Ty::Ptr { inner, alias }
         }
-        6 => Ty::Array(Box::new(read_ty(r)?), r.u64()? as usize),
+        6 => Ty::Array {
+            inner: Box::new(read_ty(r)?),
+            len: r.u64()? as usize,
+            stride: r.u64()? as usize,
+            align: r.u64()? as usize,
+        },
         7 => Ty::Struct(r.str()?),
         _ => return Err("bad type tag".into()),
     })
@@ -426,6 +433,44 @@ fn read_stmts(r: &mut Reader) -> Result<Vec<Stmt>, String> {
     Ok(out)
 }
 
+fn effect_tag(e: Effect) -> u8 {
+    match e {
+        Effect::Pure => 0,
+        Effect::Readonly => 1,
+        Effect::Io => 2,
+    }
+}
+
+fn read_effect(t: u8) -> Result<Effect, String> {
+    Ok(match t {
+        0 => Effect::Pure,
+        1 => Effect::Readonly,
+        2 => Effect::Io,
+        _ => return Err("bad effect tag".into()),
+    })
+}
+
+fn write_bound(w: &mut Writer, b: &Bound) {
+    match b {
+        Bound::Const(v) => {
+            w.u8(0);
+            w.u64(*v as u64);
+        }
+        Bound::Var(v) => {
+            w.u8(1);
+            w.str(v);
+        }
+    }
+}
+
+fn read_bound(r: &mut Reader) -> Result<Bound, String> {
+    Ok(match r.u8()? {
+        0 => Bound::Const(r.u64()? as usize),
+        1 => Bound::Var(r.str()?),
+        _ => return Err("bad bound tag".into()),
+    })
+}
+
 pub fn encode(program: &Program) -> Vec<u8> {
     let mut w = Writer(Vec::new());
     w.0.extend_from_slice(MAGIC);
@@ -460,7 +505,18 @@ pub fn encode(program: &Program) -> Vec<u8> {
             write_ty(&mut w, t);
         }
         write_ty(&mut w, &f.ret);
-        w.str(&f.effects);
+        w.u8(effect_tag(f.effects));
+        w.u64(f.owned.len() as u64);
+        for n in &f.owned {
+            w.str(n);
+        }
+        w.u64(f.bounds.len() as u64);
+        for (n, b) in &f.bounds {
+            w.str(n);
+            write_bound(&mut w, b);
+        }
+        w.u64(f.schedule.unroll.unwrap_or(0) as u64);
+        w.u8(f.schedule.fast_math as u8);
         w.u64(f.obligations as u64);
         write_stmts(&mut w, &f.body);
     }
@@ -514,7 +570,20 @@ pub fn decode(bytes: &[u8]) -> Result<Program, String> {
             params.push((r.str()?, read_ty(&mut r)?));
         }
         let ret = read_ty(&mut r)?;
-        let effects = r.str()?;
+        let effects = read_effect(r.u8()?)?;
+        let mut owned = Vec::new();
+        for _ in 0..r.u64()? {
+            owned.push(r.str()?);
+        }
+        let mut bounds = Vec::new();
+        for _ in 0..r.u64()? {
+            bounds.push((r.str()?, read_bound(&mut r)?));
+        }
+        let unroll = r.u64()? as u32;
+        let schedule = Schedule {
+            unroll: if unroll == 0 { None } else { Some(unroll) },
+            fast_math: r.u8()? != 0,
+        };
         let obligations = r.u64()? as usize;
         let body = read_stmts(&mut r)?;
         functions.push(Function {
@@ -523,6 +592,9 @@ pub fn decode(bytes: &[u8]) -> Result<Program, String> {
             ret,
             body,
             effects,
+            owned,
+            bounds,
+            schedule,
             obligations,
         });
     }

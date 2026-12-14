@@ -1,0 +1,9 @@
+(module
+  (fn tuned ((p (ptr f32 noalias)) (n i64)) f32
+    (effects readonly)
+    (bounds p n)
+    (schedule (unroll 4) (fastmath))
+    ((var s f32 (f32 0))
+     (for i i64 0 n 1
+       ((set s (fadd s (load f32 p i)))))
+     (ret s))))

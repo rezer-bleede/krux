@@ -1,7 +1,7 @@
 //! Typed program graph (KIR). One canonical shape for parsing, checking, encoding and lowering.
 
 use crate::sexpr::Sexp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alias {
@@ -17,7 +17,12 @@ pub enum Ty {
     Int { bits: u8, signed: bool },
     Float { bits: u8 },
     Ptr { inner: Box<Ty>, alias: Alias },
-    Array(Box<Ty>, usize),
+    Array {
+        inner: Box<Ty>,
+        len: usize,
+        stride: usize,
+        align: usize,
+    },
     Struct(String),
 }
 
@@ -30,13 +35,24 @@ impl Ty {
             Ty::Bool => 1,
             Ty::Int { bits, .. } | Ty::Float { bits } => (*bits as usize).div_ceil(8),
             Ty::Ptr { .. } => 8,
-            Ty::Array(t, n) => t.size() * n,
+            Ty::Array { inner, len, stride, .. } => {
+                if *len == 0 { 0 } else { (*len - 1) * stride + inner.size() }
+            }
             Ty::Struct(_) => 0, // resolved by the layout table
             Ty::Unknown | Ty::Unit => 0,
         }
     }
     pub fn align(&self) -> usize {
-        self.size().max(1)
+        match self {
+            Ty::Array { align, .. } => *align,
+            _ => self.size().max(1),
+        }
+    }
+    pub fn stride(&self) -> usize {
+        match self {
+            Ty::Array { stride, .. } => *stride,
+            _ => self.size().max(1),
+        }
     }
     pub fn is_float(&self) -> bool {
         matches!(self, Ty::Float { .. })
@@ -169,13 +185,53 @@ pub struct Extern {
     pub ret: Ty,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Pure,
+    Readonly,
+    Io,
+}
+
+impl Effect {
+    pub fn parse(s: &str) -> Result<Effect, String> {
+        match s {
+            "pure" => Ok(Effect::Pure),
+            "readonly" => Ok(Effect::Readonly),
+            "io" | "write" => Ok(Effect::Io),
+            other => Err(format!("unknown effect {other}")),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effect::Pure => "pure",
+            Effect::Readonly => "readonly",
+            Effect::Io => "io",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bound {
+    Const(usize),
+    Var(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Schedule {
+    pub unroll: Option<u32>,
+    pub fast_math: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Function {
     pub name: String,
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub body: Vec<Stmt>,
-    pub effects: String,
+    pub effects: Effect,
+    pub owned: Vec<String>,
+    pub bounds: Vec<(String, Bound)>,
+    pub schedule: Schedule,
     pub obligations: usize,
 }
 
@@ -237,10 +293,13 @@ fn parse_ty(s: &Sexp) -> Result<Ty, String> {
                 alias,
             })
         }
-        "array" => Ok(Ty::Array(
-            Box::new(parse_ty(&args[0])?),
-            args[1].atom().ok_or("expected atom")?.parse().map_err(|_| "bad array length".to_string())?,
-        )),
+        "array" => {
+            let inner = Box::new(parse_ty(&args[0])?);
+            let len: usize = args[1].atom().ok_or("expected atom")?.parse().map_err(|_| "bad array length".to_string())?;
+            let stride = find_kv_usize(args, "stride")?.unwrap_or(inner.size());
+            let align = find_kv_usize(args, "align")?.unwrap_or(inner.align());
+            Ok(Ty::Array { inner, len, stride, align })
+        }
         "structref" => Ok(Ty::Struct(args[0].atom().ok_or("expected atom")?.to_string())),
         _ => Err(format!("unknown type constructor {h}")),
     }
@@ -490,6 +549,22 @@ fn parse_kv(args: &[Sexp], key: &str) -> Result<usize, String> {
     Err(format!("missing {key}"))
 }
 
+fn find_kv_usize(args: &[Sexp], key: &str) -> Result<Option<usize>, String> {
+    for s in args {
+        if let Some(items) = s.list() {
+            if items.first().and_then(|x| x.atom()) == Some(key) {
+                let v: usize = items[1]
+                    .atom()
+                    .ok_or("expected atom")?
+                    .parse()
+                    .map_err(|_| format!("bad {key}"))?;
+                return Ok(Some(v));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn parse_extern(args: &[Sexp]) -> Result<Extern, String> {
     let mut arg_types = Vec::new();
     for t in list(&args[1], "extern args")? {
@@ -510,21 +585,79 @@ fn parse_function(args: &[Sexp]) -> Result<Function, String> {
         params.push((atom(&pa[0], "param name")?.to_string(), parse_ty(&pa[1])?));
     }
     let ret = parse_ty(&args[2])?;
-    let mut effects = "unknown".to_string();
-    let mut body_start = 3;
-    if let Ok((h, a)) = head(&args[3], "fn body") {
-        if h == "effects" {
-            effects = atom(&a[0], "effects")?.to_string();
-            body_start = 4;
+    let mut effects = Effect::Io;
+    let mut owned = Vec::new();
+    let mut bounds = Vec::new();
+    let mut schedule = Schedule::default();
+    let mut body_items = None;
+    for item in &args[3..] {
+        let (h, a) = match head(item, "fn item") {
+            Ok(v) => v,
+            Err(_) => {
+                body_items = Some(list(item, "fn body")?);
+                break;
+            }
+        };
+        match h {
+            "effects" => effects = Effect::parse(atom(&a[0], "effects")?)?,
+            "owned" => {
+                for n in a {
+                    owned.push(atom(n, "owned")?.to_string());
+                }
+            }
+            "bounds" => {
+                let mut i = 0;
+                while i < a.len() {
+                    let nested = a[i].list().is_some();
+                    let (param, text) = if nested {
+                        let ba = list(&a[i], "bounds")?;
+                        (atom(&ba[0], "bounds name")?, atom(&ba[1], "bounds value")?)
+                    } else {
+                        (
+                            atom(&a[i], "bounds name")?,
+                            atom(a.get(i + 1).ok_or("missing bounds value")?, "bounds value")?,
+                        )
+                    };
+                    let param = param.to_string();
+                    let bound = match text.parse::<usize>() {
+                        Ok(v) => Bound::Const(v),
+                        Err(_) => Bound::Var(text.to_string()),
+                    };
+                    bounds.push((param, bound));
+                    i += if nested { 1 } else { 2 };
+                }
+            }
+            "schedule" => {
+                for fact in a {
+                    let (fh, fa) = head(fact, "schedule")?;
+                    match fh {
+                        "unroll" => {
+                            schedule.unroll = Some(
+                                fa[0].atom().ok_or("expected unroll factor")?
+                                    .parse().map_err(|_| "bad unroll factor".to_string())?,
+                            );
+                        }
+                        "fastmath" => schedule.fast_math = true,
+                        _ => return Err(format!("unknown schedule fact {fh}")),
+                    }
+                }
+            }
+            _ => {
+                body_items = Some(list(item, "fn body")?);
+                break;
+            }
         }
     }
-    let body = parse_stmts(list(&args[body_start], "fn body")?)?;
+    let body = parse_stmts(body_items.ok_or("missing fn body")?)?;
     Ok(Function {
         name,
         params,
         ret,
         body,
         effects,
+        owned,
+        bounds,
+        schedule,
         obligations: 0,
     })
 }
@@ -535,8 +668,30 @@ struct CheckCtx<'a> {
     program: &'a Program,
     env: HashMap<String, Ty>,
     rets: Ty,
+    effects: Effect,
+    owned: HashSet<String>,
+    consumed: HashSet<String>,
+    callee_effects: HashMap<String, Effect>,
     obligations: usize,
     errors: Vec<String>,
+}
+
+fn validate_ty(ty: &Ty, errors: &mut Vec<String>) {
+    match ty {
+        Ty::Array { inner, stride, align, .. } => {
+            validate_ty(inner, errors);
+            if *stride < inner.size() {
+                errors.push("array stride smaller than element size".into());
+            }
+            if *align == 0 || !align.is_power_of_two() {
+                errors.push("array align must be a power of two".into());
+            } else if *stride % *align != 0 {
+                errors.push("array stride not a multiple of align".into());
+            }
+        }
+        Ty::Ptr { inner, .. } => validate_ty(inner, errors),
+        _ => {}
+    }
 }
 
 pub fn check(program: &mut Program) -> Result<(), Vec<String>> {
@@ -557,16 +712,39 @@ pub fn check(program: &mut Program) -> Result<(), Vec<String>> {
         }
     }
     let program_snapshot = program.clone();
+    let callee_effects: HashMap<String, Effect> = program_snapshot
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.effects))
+        .collect();
     for f in &mut program.functions {
         let mut ctx = CheckCtx {
             program: &program_snapshot,
             env: HashMap::new(),
             rets: f.ret.clone(),
+            effects: f.effects,
+            owned: f.owned.iter().cloned().collect(),
+            consumed: HashSet::new(),
+            callee_effects: callee_effects.clone(),
             obligations: 0,
             errors: Vec::new(),
         };
         for (name, ty) in &f.params {
+            validate_ty(ty, &mut ctx.errors);
             ctx.env.insert(name.clone(), ty.clone());
+            if ctx.owned.contains(name) && !matches!(ty, Ty::Ptr { .. }) {
+                ctx.errors.push(format!("owned {name}: not a pointer"));
+            }
+        }
+        for name in &f.owned {
+            if !ctx.env.contains_key(name) {
+                ctx.errors.push(format!("owned {name}: unknown parameter"));
+            }
+        }
+        for (name, _) in &f.bounds {
+            if !ctx.env.contains_key(name) {
+                ctx.errors.push(format!("bounds {name}: unknown parameter"));
+            }
         }
         let mut body = std::mem::take(&mut f.body);
         check_stmts(&mut body, &mut ctx);
@@ -589,6 +767,11 @@ fn check_stmts(stmts: &mut [Stmt], ctx: &mut CheckCtx<'_>) {
                 if init.ty != Ty::Unknown && init.ty != *ty {
                     ctx.errors.push(format!("var {name}: type mismatch {:?} vs {ty:?}", init.ty));
                 }
+                if let ExprKind::Var(src) = &init.kind {
+                    if ctx.owned.contains(src) {
+                        ctx.errors.push(format!("owned {src}: pointer aliased by {name}"));
+                    }
+                }
                 init.ty = ty.clone();
                 ctx.env.insert(name.clone(), ty.clone());
             }
@@ -597,6 +780,11 @@ fn check_stmts(stmts: &mut [Stmt], ctx: &mut CheckCtx<'_>) {
                 let ty = ctx.env.get(name).cloned().unwrap_or(Ty::Unknown);
                 if expr.ty != Ty::Unknown && expr.ty != ty {
                     ctx.errors.push(format!("set {name}: type mismatch"));
+                }
+                if let ExprKind::Var(src) = &expr.kind {
+                    if ctx.owned.contains(src) {
+                        ctx.errors.push(format!("owned {src}: pointer stored in {name}"));
+                    }
                 }
                 expr.ty = ty;
             }
@@ -617,6 +805,18 @@ fn check_stmts(stmts: &mut [Stmt], ctx: &mut CheckCtx<'_>) {
                 check_stmts(body, ctx);
             }
             Stmt::Store { ptr, idx, value, len } => {
+                if ctx.effects != Effect::Io {
+                    ctx.errors.push(format!(
+                        "effect {}: store in {} function",
+                        ctx.effects.as_str(),
+                        ctx.effects.as_str()
+                    ));
+                }
+                if let ExprKind::Var(p) = &ptr.kind {
+                    if ctx.owned.contains(p) {
+                        ctx.errors.push(format!("owned {p}: pointer stored through"));
+                    }
+                }
                 check_expr(ptr, ctx);
                 check_expr(idx, ctx);
                 check_expr(value, ctx);
@@ -690,6 +890,19 @@ fn check_expr(expr: &mut Expr, ctx: &mut CheckCtx<'_>) {
         ExprKind::Call(name, args) => {
             for a in args {
                 check_expr(a, ctx);
+                if let ExprKind::Var(p) = &a.kind {
+                    if ctx.owned.contains(p) && !ctx.consumed.insert(p.clone()) {
+                        ctx.errors.push(format!("owned {p}: pointer consumed twice"));
+                    }
+                }
+            }
+            if let Some(callee) = ctx.callee_effects.get(name) {
+                if ctx.effects == Effect::Pure && *callee != Effect::Pure {
+                    ctx.errors.push(format!("effect pure: calls {name} ({})", callee.as_str()));
+                }
+                if ctx.effects == Effect::Readonly && *callee == Effect::Io {
+                    ctx.errors.push(format!("effect readonly: calls io function {name}"));
+                }
             }
             if let Some(ext) = ctx.program.externs.iter().find(|e| e.name == *name) {
                 expr.ty = ext.ret.clone();
@@ -738,17 +951,49 @@ pub fn to_sexps(program: &Program) -> Vec<Sexp> {
         for (name, ty) in &f.params {
             params.push(Sexp::List(vec![Sexp::Atom(name.clone()), ty_sexp(ty)]));
         }
-        items.push(Sexp::List(vec![
+        let mut decls = vec![Sexp::List(vec![
+            Sexp::Atom("effects".into()),
+            Sexp::Atom(f.effects.as_str().into()),
+        ])];
+        if !f.owned.is_empty() {
+            decls.push(Sexp::List(
+                std::iter::once(Sexp::Atom("owned".into()))
+                    .chain(f.owned.iter().map(|n| Sexp::Atom(n.clone())))
+                    .collect(),
+            ));
+        }
+        if !f.bounds.is_empty() {
+            decls.push(Sexp::List(
+                std::iter::once(Sexp::Atom("bounds".into()))
+                    .chain(f.bounds.iter().map(|(n, b)| Sexp::List(vec![
+                        Sexp::Atom(n.clone()),
+                        Sexp::Atom(match b {
+                            Bound::Const(v) => v.to_string(),
+                            Bound::Var(v) => v.clone(),
+                        }),
+                    ])))
+                    .collect(),
+            ));
+        }
+        if f.schedule.unroll.is_some() || f.schedule.fast_math {
+            let mut facts = vec![Sexp::Atom("schedule".into())];
+            if let Some(n) = f.schedule.unroll {
+                facts.push(Sexp::List(vec![Sexp::Atom("unroll".into()), Sexp::Atom(n.to_string())]));
+            }
+            if f.schedule.fast_math {
+                facts.push(Sexp::List(vec![Sexp::Atom("fastmath".into())]));
+            }
+            decls.push(Sexp::List(facts));
+        }
+        decls.push(Sexp::List(f.body.iter().map(stmt_sexp).collect()));
+        let mut fn_item = vec![
             Sexp::Atom("fn".into()),
             Sexp::Atom(f.name.clone()),
             Sexp::List(params),
             ty_sexp(&f.ret),
-            Sexp::List(vec![
-                Sexp::Atom("effects".into()),
-                Sexp::Atom(f.effects.clone()),
-            ]),
-            Sexp::List(f.body.iter().map(stmt_sexp).collect()),
-        ]));
+        ];
+        fn_item.extend(decls);
+        items.push(Sexp::List(fn_item));
     }
     vec![Sexp::List(items)]
 }
@@ -764,11 +1009,20 @@ fn ty_sexp(ty: &Ty) -> Sexp {
             ty_sexp(inner),
             Sexp::Atom(if *alias == Alias::Noalias { "noalias" } else { "mayalias" }.into()),
         ]),
-        Ty::Array(t, n) => Sexp::List(vec![
-            Sexp::Atom("array".into()),
-            ty_sexp(t),
-            Sexp::Atom(n.to_string()),
-        ]),
+        Ty::Array { inner, len, stride, align } => {
+            let mut v = vec![
+                Sexp::Atom("array".into()),
+                ty_sexp(inner),
+                Sexp::Atom(len.to_string()),
+            ];
+            if *stride != inner.size() {
+                v.push(Sexp::List(vec![Sexp::Atom("stride".into()), Sexp::Atom(stride.to_string())]));
+            }
+            if *align != inner.align() {
+                v.push(Sexp::List(vec![Sexp::Atom("align".into()), Sexp::Atom(align.to_string())]));
+            }
+            Sexp::List(v)
+        }
         Ty::Struct(name) => Sexp::List(vec![Sexp::Atom("structref".into()), Sexp::Atom(name.clone())]),
         Ty::Unknown => Sexp::Atom("unknown".into()),
     }

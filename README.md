@@ -10,7 +10,8 @@ versioned binary graph (`.kxir`); `.kx` S-expressions are the agent-facing assem
 - `runtime/` — reserved for the future runtime
 - `tests/` — reserved for external golden tests (unit tests live in `compiler/src/main.rs`)
 - `bench/` — five kernels with C and Rust baselines and a shared timing driver
-- `docs/decisions.md`, `docs/milestones/` — design decisions and milestone reports
+- `docs/decisions.md`, `docs/milestones/` — design decisions and milestone reports (M0–M4)
+- `tests/*.kx` — golden fixtures for strided arrays, effects/ownership violations, and schedules
 
 ## Build and test
 
@@ -21,8 +22,19 @@ cargo test
 ./target/debug/kruxc emit-mlir bench/kernels/dot.kx -o /tmp/dot.mlir
 ./target/debug/kruxc assemble bench/kernels/dot.kx -o /tmp/dot.kxir
 ./target/debug/kruxc disassemble /tmp/dot.kxir -o /tmp/dot.roundtrip.kx
+./target/debug/kruxc verify bench/kernels/dot.kx
 python3 bench/run.py
 ```
+
+## Phase status
+
+- M0: KIR, codec, MLIR lowering, C/Rust benchmarks.
+- M1: explicit array stride/alignment (SoA) with byte-GEP lowering.
+- M2: effect enforcement, linear owned pointers, bounds/ownership facts.
+- M3: `kruxc verify` interval proofs for unchecked bounds.
+- M4: `(schedule (unroll N) (fastmath))` facts driving final codegen flags.
+- M5: not implemented. GPU placement and Cranelift conflict with the MLIR/LLVM-only brief; SIMD
+  needs explicit MLIR vector IR, not a compiler flag. See `spec/core.md` §7.
 
 Requires Rust stable (rustup) and Homebrew LLVM/MLIR 17 to build melior. To get Rust-parity codegen,
 point `KRUX_LLVM_PREFIX` at an LLVM 23 install; `bench/run.py` auto-detects

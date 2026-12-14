@@ -45,4 +45,29 @@ reports gaps and investigates any kernel that does not.
 
 ## D9 — Non-goals for M0
 Effects enforcement, regions/linear types, verifier, schedule language, SIMD/GPU, threads,
-generics, incremental compilation, query API.
+generics, incremental compilation, query API. Implemented later where marked below.
+
+## D10 — M1 array layout
+`(array T N (stride S) (align A))` is a typed KIR variant, so stride survives the binary codec and
+canonical text. Unstrided arrays keep the old syntax and the old GEP. Strided access lowers to a byte
+GEP (`i8`, `index * stride`) with the declared alignment; no new runtime or pointer arithmetic type.
+
+## D11 — M2 effects and ownership
+Effects are an enum (`pure`, `readonly`, `io`; `write` aliases `io`) checked in KIR, not a string.
+`pure` allows loads but no stores/io calls. `(owned p)` is a linear rule on pointer parameters: no
+aliasing into locals, no store through it, at most one call consumption. No region system yet.
+
+## D12 — M3 verifier
+Interval analysis over KIR discharges bounds obligations; unchecked arithmetic is counted as
+declared trust rather than silently dropped. `kruxc verify` is a separate command/text+JSON report,
+not part of `build`, so trusted kernels can still be compiled while proofs are being written.
+
+## D13 — M4 schedule
+Function-level `(schedule (unroll N) (fastmath))` facts drive the final clang flags. No custom
+codegen and no transform-dialect dependency; this is deliberately crude (one factor for the whole
+function) and is the first thing to replace with per-loop MLIR transform schedules.
+
+## D14 — M5 deferred
+GPU placement and a Cranelift debug path are not implemented: the brief mandates MLIR/LLVM only,
+and there is no GPU target/runtime in the core spec. SIMD through MLIR vector dialect is the next
+real performance step, not a backend flag.

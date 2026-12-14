@@ -2,6 +2,7 @@ mod codec;
 mod ir;
 mod lower;
 mod sexpr;
+mod verify;
 
 use std::{
     env,
@@ -159,6 +160,30 @@ fn run() -> Result<(), String> {
                 println!("ok: {} function(s)", program.functions.len());
             }
         }
+        "verify" => {
+            let program = load_program(input, json)?;
+            let reports = verify::verify(&program);
+            if json {
+                let items: Vec<String> = reports.iter().map(|r| {
+                    let open: Vec<String> = r.open.iter().map(|o| json_string(o)).collect();
+                    format!(
+                        "{{\"function\":{},\"discharged\":{},\"trusted\":{},\"open\":[{}]}}",
+                        json_string(&r.function), r.discharged, r.trusted, open.join(",")
+                    )
+                }).collect();
+                println!("{{\"reports\":[{}]}}", items.join(","));
+            } else {
+                for r in &reports {
+                    println!("{}: discharged {} trusted {} open {}", r.function, r.discharged, r.trusted, r.open.len());
+                    for o in &r.open {
+                        println!("  {o}");
+                    }
+                }
+            }
+            if reports.iter().any(|r| !r.open.is_empty()) {
+                return Err("verification failed".into());
+            }
+        }
         "emit-mlir" => {
             let program = load_program(input, json)?;
             let mlir = lower::lower_to_mlir(&program)?;
@@ -174,11 +199,27 @@ fn run() -> Result<(), String> {
             let (_, llvm) = mlir_and_llvm(&program)?;
             let output = flag("-o").ok_or("build needs -o <file>")?;
             let object = args.iter().any(|a| a == "--object");
+            // M4 schedule facts drive the final backend without a custom code generator.
+            let mut schedule_flags: Vec<String> = Vec::new();
+            if let Some(n) = program.functions.iter().find_map(|f| f.schedule.unroll) {
+                schedule_flags.extend([
+                    "-mllvm".into(),
+                    "-unroll-threshold=1000".into(),
+                    "-mllvm".into(),
+                    format!("-unroll-count={n}"),
+                    "-mllvm".into(),
+                    "-unroll-runtime".into(),
+                ]);
+            }
+            if program.functions.iter().any(|f| f.schedule.fast_math) {
+                schedule_flags.push("-ffast-math".into());
+            }
             let mut clang = Command::new(llvm_bin("clang"));
             clang.arg(if object { "-c" } else { "-o" });
             if !object {
                 clang.arg(output);
             }
+            clang.args(&schedule_flags);
             clang
                 .args(["-O3", "-march=native", "-x", "ir", "-"])
                 .stdin(std::process::Stdio::piped());
@@ -255,5 +296,59 @@ mod tests {
         let program = checked_program();
         let mlir = lower::lower_to_mlir(&program).unwrap();
         assert!(mlir.contains("func.func @dot"));
+    }
+
+    fn parse_path(path: &str) -> ir::Program {
+        let src = fs::read_to_string(path).unwrap();
+        ir::parse_program(&sexpr::parse(&src).unwrap()).unwrap()
+    }
+
+    fn fixture(name: &str) -> ir::Program {
+        let path = format!("{}/../tests/{name}", env!("CARGO_MANIFEST_DIR"));
+        let mut p = parse_path(&path);
+        ir::check(&mut p).unwrap();
+        p
+    }
+
+    #[test]
+    fn m1_strided_array_lowering() {
+        let p = fixture("soa.kx");
+        assert_eq!(codec::decode(&codec::encode(&p)).unwrap(), p);
+        let mlir = lower::lower_to_mlir(&p).unwrap();
+        assert!(mlir.contains("arith.muli"), "expected byte-stride GEP: {mlir}");
+    }
+
+    #[test]
+    fn m2_effects_and_ownership() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut bad_effect = parse_path(&format!("{root}/../tests/effects_bad.kx"));
+        let errors = ir::check(&mut bad_effect).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("store in pure")), "{errors:?}");
+        let mut bad_owned = parse_path(&format!("{root}/../tests/owned_bad.kx"));
+        let errors = ir::check(&mut bad_owned).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("consumed twice")), "{errors:?}");
+    }
+
+    #[test]
+    fn m3_kernels_verify() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        for k in ["dot", "matmul", "prefix", "stencil", "histogram"] {
+            let mut p = parse_path(&format!("{root}/../bench/kernels/{k}.kx"));
+            ir::check(&mut p).unwrap();
+            let reports = verify::verify(&p);
+            assert!(reports.iter().all(|r| r.open.is_empty()), "{k}: {reports:?}");
+        }
+    }
+
+    #[test]
+    fn m4_schedule_roundtrip() {
+        let p = fixture("schedule.kx");
+        assert_eq!(p.functions[0].schedule.unroll, Some(4));
+        assert!(p.functions[0].schedule.fast_math);
+        assert_eq!(codec::decode(&codec::encode(&p)).unwrap(), p);
+        let text = sexpr::print_program(&ir::to_sexps(&p));
+        let mut reparsed = ir::parse_program(&sexpr::parse(&text).unwrap()).unwrap();
+        ir::check(&mut reparsed).unwrap();
+        assert_eq!(reparsed, p);
     }
 }

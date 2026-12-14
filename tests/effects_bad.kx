@@ -1,0 +1,6 @@
+(module
+  (fn bad ((p (ptr f32 noalias)) (n i64)) unit
+    (effects pure)
+    ((for i i64 0 n 1
+       ((store p i (f32 1))))
+     (ret))))

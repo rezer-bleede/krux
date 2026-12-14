@@ -27,6 +27,7 @@ Names are ASCII identifiers. All numeric conversions are explicit.
 | `unit` | no value |
 | `(ptr T MODE)` | opaque pointer to `T`; `MODE` is `noalias` or `mayalias` |
 | `(array T N)` | fixed-size array of `T`, element stride = `sizeof(T)` |
+| `(array T N (stride S) (align A))` | explicit byte stride and alignment (M1), for SoA layouts |
 | `(struct NAME)` | nominal struct declared by `layout` |
 
 `noalias` is the default declared aliasing mode; `mayalias` must be written when pointers may
@@ -35,8 +36,10 @@ overlap. Violating a declared fact is an invalid program.
 ### Layouts
 
 Struct size, alignment and every field offset are declared. Fields must be in strictly ascending,
-non-overlapping order and satisfy their type's alignment. Arrays are contiguous; stride/alignment
-overrides arrive with the SoA/AoS work in M1.
+non-overlapping order and satisfy their type's alignment. Arrays are contiguous unless an explicit
+`stride` is declared (M1): `stride >= sizeof(T)`, `align` a power of two, and `stride % align == 0`.
+Loads/stores through a pointer to a strided array address bytes at `index * stride`, with the
+declared alignment on the memory op.
 
 ## 3. Statements and expressions
 
@@ -57,21 +60,26 @@ parseable facts stored in the IR.
 * Integer `uadd/usub/umul/udiv/urem` are unchecked; `add/sub/mul/div/rem` are checked and trap on
   overflow or division by zero. Unchecked forms record obligations and permit `nuw`/`nsw`.
 
-M0 has no verifier. Every unchecked operation creates an obligation in the canonical graph for
-M3 to discharge. Until then, unchecked code is trusted and unsound if the fact is false.
+Every unchecked operation creates an obligation in the canonical graph. From M3, `kruxc verify`
+discharges bounds obligations by interval analysis and reports what remains open. Unchecked
+arithmetic overflow is declared-trust: the agent asserts the proof out of band and the verifier
+counts it as `trusted`.
 
-## 4. Effects, ownership, refinements
+## 4. Effects, ownership, refinements (M2/M3)
 
-Syntax for `(effects pure|readonly|io)` is accepted and stored, but not enforced in M0. Regions,
-linear/affine ownership, and refinement predicates are reserved fields in the binary format; they
-carry no semantics until M2/M3.
+Functions declare `(effects pure|readonly|io)` (`write` is accepted as `io`). `pure` forbids stores
+and calls to non-pure functions; `readonly` forbids stores and calls to `io` functions. Loads are
+allowed in both. `(owned p)` marks a pointer parameter as linear: it must not be aliased into a
+local, stored through, or consumed by more than one call. `(bounds p N)` or `(bounds p n)` declares
+the object length for pointer parameter `p`, as a constant or a symbolic parameter. Regions and
+general refinement predicates remain reserved.
 
 ## 5. Semantics
 
 * Evaluation order is left-to-right, source order.
 * Integer overflow in checked operations traps; there is no wraparound unless `u*` is used.
 * Shifts by a count greater than or equal to the operand width trap in checked form.
-* Floats are strict IEEE-754; reassociation requires a declared fast-math fact (unused in M0).
+* Floats are strict IEEE-754; reassociation requires a declared `(schedule (fastmath))` fact.
 * No undefined behavior from bounds or overflow in checked code. Unchecked code is a proof
   obligation, not a license for arbitrary UB.
 
@@ -79,10 +87,16 @@ carry no semantics until M2/M3.
 
 KIR → MLIR (`func`, `arith`, `scf`, `cf`, `llvm`) via melior → `mlir-opt` verify/canonicalize/
 convert-to-llvm → `mlir-translate --mlir-to-llvmir` → clang. Facts are retained in KIR; the MLIR
-lowering emits `noalias`/alignment/no-wrap attributes where MLIR models them.
+lowering emits alignment/no-wrap attributes where MLIR models them. M4 schedule facts
+`(schedule (unroll N) (fastmath))` drive the final clang invocation (`-mllvm` unroll flags,
+`-ffast-math`) instead of a custom code generator.
 
-## 7. Open questions
+## 7. Status and open questions
 
-* Exact refinement-type syntax and the SMT backend (M3): interval-only first, then Z3?
-* Schedule language shape (M4): annotate KIR loops vs a separate MLIR transform dialect script.
-* SIMD/GPU placement and the Cranelift debug path (M5).
+* Implemented: M0 pipeline, M1 explicit array stride/align, M2 effects/ownership checks, M3
+  interval verifier, M4 schedule facts.
+* M5 (SIMD/GPU placement, Cranelift debug path) is not implemented. The brief forbids custom
+  codegen and names MLIR/LLVM as the only backend; Cranelift would be a second code generator and
+  GPU placement needs a GPU runtime and target that the core spec does not define.
+* Future verifier work: richer refinement predicates and an SMT backend; per-loop transform-dialect
+  schedules instead of the current function-wide backend flags.

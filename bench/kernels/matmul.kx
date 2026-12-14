@@ -1,6 +1,7 @@
 (module
   (fn matmul ((a (ptr f32 noalias)) (b (ptr f32 noalias)) (c (ptr f32 noalias))) unit
     (effects write)
+    (bounds a 16384) (bounds b 16384) (bounds c 16384)
     ((for i i64 0 128 1
        ((for j i64 0 128 1
           ((var s f32 (f32 0))
