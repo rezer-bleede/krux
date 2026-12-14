@@ -21,8 +21,8 @@ KRUX_ENV = {**os.environ, "KRUX_LLVM_PREFIX": _PREFIX}
 CC = pathlib.Path(_PREFIX) / "bin" / "clang"
 LD = "/usr/bin/clang"
 SDK = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
-KERNELS = ["dot", "matmul", "prefix", "stencil", "histogram", "argmax"]
-REPS = {"dot": 8, "matmul": 3, "prefix": 8, "stencil": 8, "histogram": 4, "argmax": 8}
+KERNELS = ["dot", "matmul", "prefix", "stencil", "histogram", "argmax", "conv"]
+REPS = {"dot": 8, "matmul": 3, "prefix": 8, "stencil": 8, "histogram": 4, "argmax": 8, "conv": 3}
 RUNS = 5
 
 

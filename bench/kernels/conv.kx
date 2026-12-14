@@ -1,0 +1,16 @@
+(module
+  (fn conv ((inp (ptr f32 noalias)) (w (ptr f32 noalias)) (out (ptr f32 noalias))) unit
+    (effects write)
+    (bounds inp 278784) (bounds w 36864) (bounds out 262144)
+    ((for y i64 0 64 1
+       ((for x i64 0 64 1
+          ((for oc i64 0 64 1
+             ((var s f32 (f32 0))
+              (for ky i64 0 3 1
+                ((for kx i64 0 3 1
+                   ((for ic i64 0 64 1
+                      ((set s (fadd s (fmul (load f32 inp (uadd (umul (uadd (umul (uadd y ky) 66) (uadd x kx)) 64) ic))
+                                            (load f32 w (uadd (umul (uadd (umul (uadd (umul ky 3) kx) 64) ic) 64) oc)))))))))))
+              (store out (uadd (umul (uadd (umul y 64) x) 64) oc) s))))
+           )))
+     (ret))))

@@ -415,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn m7_conv_blocking() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut p = parse_path(&format!("{root}/../bench/kernels/conv.kx"));
+        ir::check(&mut p).unwrap();
+        let before = p.clone();
+        opt::optimize(&mut p);
+        assert_ne!(p, before, "conv blocking must fire");
+        let mlir = lower::lower_to_mlir(&before).unwrap();
+        assert!(mlir.contains("arith.muli"), "{mlir}");
+        // A mayalias weight blocks the transform.
+        let mut bad = before;
+        bad.functions[0].params[1].1 = ir::Ty::Ptr {
+            inner: Box::new(ir::Ty::Float { bits: 32 }),
+            alias: ir::Alias::Mayalias,
+        };
+        let unchanged = bad.clone();
+        opt::optimize(&mut bad);
+        assert_eq!(bad, unchanged, "mayalias weight must not be blocked");
+    }
+
+    #[test]
     fn m6_reduction_interchange() {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut p = parse_path(&format!("{root}/../bench/kernels/matmul.kx"));

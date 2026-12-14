@@ -44,6 +44,28 @@ pub extern "C" fn stencil(x: *const f32, y: *mut f32, n: i64) {
 }
 
 #[no_mangle]
+pub extern "C" fn conv(inp: *const f32, w: *const f32, out: *mut f32) {
+    for y in 0..64isize {
+        for x in 0..64isize {
+            for oc in 0..64isize {
+                let mut s = 0.0f32;
+                for ky in 0..3isize {
+                    for kx in 0..3isize {
+                        for ic in 0..64isize {
+                            unsafe {
+                                s += *inp.offset((((y + ky) * 66 + (x + kx)) * 64) + ic)
+                                    * *w.offset((((ky * 3 + kx) * 64 + ic) * 64) + oc);
+                            }
+                        }
+                    }
+                }
+                unsafe { *out.offset(((y * 64 + x) * 64) + oc) = s };
+            }
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn argmax(a: *const f32, n: i64) -> i64 {
     let mut bi: i64 = 0;
     let mut bv = unsafe { *a };

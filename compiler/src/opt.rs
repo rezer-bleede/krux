@@ -54,6 +54,10 @@ fn rewrite(stmts: Vec<Stmt>, noalias: &HashSet<String>, used: &HashSet<String>) 
             out.push(update);
             continue;
         }
+        if let Some(blocked) = conv_block(&s, noalias, used) {
+            out.push(blocked);
+            continue;
+        }
         out.push(match s {
             Stmt::For { name, start, end, step, body } => Stmt::For {
                 name,
@@ -224,6 +228,256 @@ fn interchange(
     };
     let _ = (l1, l2); // checked loads are preserved verbatim in the cloned expressions
     Some((zero_loop, k_loop))
+}
+
+/// Block the output-channel loop of a convolution-shaped reduction by 8:
+/// `for oc { s=0; for ky,kx,ic { s += in[..ic] * w[..ic,oc] }; out[..,oc]=s }`
+/// becomes 8 accumulators sharing each input load. Each output still sums its
+/// (ky,kx,ic) terms in the original order, so results are bit-identical.
+fn conv_block(stmt: &Stmt, noalias: &HashSet<String>, used: &HashSet<String>) -> Option<Stmt> {
+    const B: i128 = 8;
+    let Stmt::For { name: oc, start: os, end: oe, step: ostep, body } = stmt else {
+        return None;
+    };
+    if body.len() != 3 {
+        return None;
+    }
+    let (ExprKind::Int(ostep_v), ExprKind::Int(start_v), ExprKind::Int(end_v)) =
+        (&ostep.kind, &os.kind, &oe.kind)
+    else {
+        return None;
+    };
+    if *ostep_v != 1 || (end_v - start_v) % B != 0 || end_v - start_v <= 0 {
+        return None;
+    }
+    let (
+        Stmt::Var { name: acc, ty: acc_ty, init },
+        Stmt::For { name: ky, start: kys, end: kye, step: kystep, body: kybody },
+        Stmt::Store { ptr: out_ptr, idx: out_idx, value: out_val, len: out_len },
+    ) = (&body[0], &body[1], &body[2])
+    else {
+        return None;
+    };
+    if *acc_ty != F32 || !matches!(init.kind, ExprKind::Float(v) if v == 0.0) {
+        return None;
+    }
+    if !matches!(&out_val.kind, ExprKind::Var(v) if v == acc) || kybody.len() != 1 {
+        return None;
+    }
+    let Stmt::For { name: kx, start: kxs, end: kxe, step: kxstep, body: kxbody } = &kybody[0]
+    else {
+        return None;
+    };
+    if kxbody.len() != 1 {
+        return None;
+    }
+    let Stmt::For { name: ic, start: ics, end: ice, step: icstep, body: icbody } = &kxbody[0]
+    else {
+        return None;
+    };
+    if icbody.len() != 1 || ky == oc || kx == oc || ic == oc || ky == kx || kx == ic || ky == ic {
+        return None;
+    }
+    // Inner bounds are cloned into the blocked nest: they must be pure and
+    // must not depend on the channel loop variable.
+    for (s_, e_, st_) in [(kys, kye, kystep), (kxs, kxe, kxstep), (ics, ice, icstep)] {
+        if mentions(s_, oc) || mentions(e_, oc) || mentions(st_, oc)
+            || !pure_value(s_) || !pure_value(e_) || !pure_value(st_)
+        {
+            return None;
+        }
+    }
+    let Stmt::Set { name: set_name, expr: sum } = &icbody[0] else { return None };
+    if set_name != acc {
+        return None;
+    }
+    let ExprKind::Bin(BinOp::FAdd, _, lhs, rhs) = &sum.kind else { return None };
+    if !matches!(&lhs.kind, ExprKind::Var(v) if v == acc) {
+        return None;
+    }
+    let ExprKind::Bin(BinOp::FMul, _, fa, fb) = &rhs.kind else { return None };
+    let loads = [fa.as_ref(), fb.as_ref()];
+    let mut in_load: Option<&Expr> = None;
+    let mut w_load: Option<&Expr> = None;
+    for load in loads {
+        let ExprKind::Load { elem, ptr, len: None, .. } = &load.kind else { return None };
+        if *elem != F32 {
+            return None;
+        }
+        let ExprKind::Var(base) = &ptr.kind else { return None };
+        let idx: &Expr = match &load.kind {
+            ExprKind::Load { idx, .. } => idx,
+            _ => unreachable!(),
+        };
+        if !noalias.contains(base.as_str()) {
+            return None;
+        }
+        if affine_coeff(idx, oc) == Some(1) {
+            if w_load.is_some() {
+                return None;
+            }
+            w_load = Some(load);
+        } else if !mentions(idx, oc) {
+            if in_load.is_some() {
+                return None;
+            }
+            in_load = Some(load);
+        } else {
+            return None;
+        }
+    }
+    let (in_load, w_load) = (in_load?, w_load?);
+    let in_first = matches!(&fa.kind, ExprKind::Load { .. }) && std::ptr::eq(fa.as_ref(), in_load);
+    let ExprKind::Var(in_base) = (match &in_load.kind {
+        ExprKind::Load { ptr, .. } => &ptr.kind,
+        _ => unreachable!(),
+    }) else {
+        return None;
+    };
+    let ExprKind::Var(out_base) = &out_ptr.kind else { return None };
+    if !noalias.contains(out_base.as_str())
+        || affine_coeff(out_idx, oc) != Some(1)
+        || !pure_value(out_idx)
+    {
+        return None;
+    }
+    let w_base = match &w_load.kind {
+        ExprKind::Load { ptr, .. } => match &ptr.kind {
+            ExprKind::Var(n) => n.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if in_base == &w_base || in_base == out_base || &w_base == out_base {
+        return None;
+    }
+
+    let fresh = |stem: &str| -> String {
+        let mut name = stem.to_string();
+        let mut n = 0;
+        while used.contains(&name) {
+            n += 1;
+            name = format!("{stem}{n}");
+        }
+        name
+    };
+    let ocb = fresh(&format!("{oc}b"));
+    let av = fresh(&format!("{acc}in"));
+    let accs: Vec<String> = (0..B).map(|r| fresh(&format!("{acc}b{r}"))).collect();
+
+    let subst = |e: &Expr, r: i128| -> Expr { subst_var(e, oc, &ocb, r) };
+    let w_at = |r: i128| -> Expr {
+        let mut w = subst(w_load, r);
+        w.ty = F32;
+        w
+    };
+    let mut ic_body: Vec<Stmt> = vec![Stmt::Var {
+        name: av.clone(),
+        ty: F32,
+        init: (*in_load).clone(),
+    }];
+    for r in 0..B {
+        let prod = if in_first {
+            Expr {
+                kind: ExprKind::Bin(BinOp::FMul, true,
+                    Box::new(Expr { kind: ExprKind::Var(av.clone()), ty: F32 }),
+                    Box::new(w_at(r))),
+                ty: F32,
+            }
+        } else {
+            Expr {
+                kind: ExprKind::Bin(BinOp::FMul, true,
+                    Box::new(w_at(r)),
+                    Box::new(Expr { kind: ExprKind::Var(av.clone()), ty: F32 })),
+                ty: F32,
+            }
+        };
+        ic_body.push(Stmt::Set {
+            name: accs[r as usize].clone(),
+            expr: Expr {
+                kind: ExprKind::Bin(BinOp::FAdd, true,
+                    Box::new(Expr { kind: ExprKind::Var(accs[r as usize].clone()), ty: F32 }),
+                    Box::new(prod)),
+                ty: F32,
+            },
+        });
+    }
+    let ic_loop = Stmt::For {
+        name: ic.clone(),
+        start: (*ics).clone(),
+        end: (*ice).clone(),
+        step: (*icstep).clone(),
+        body: ic_body,
+    };
+    let kx_loop = Stmt::For {
+        name: kx.clone(),
+        start: (*kxs).clone(),
+        end: (*kxe).clone(),
+        step: (*kxstep).clone(),
+        body: vec![ic_loop],
+    };
+    let ky_loop = Stmt::For {
+        name: ky.clone(),
+        start: (*kys).clone(),
+        end: (*kye).clone(),
+        step: (*kystep).clone(),
+        body: vec![kx_loop],
+    };
+    let mut body_new: Vec<Stmt> = accs
+        .iter()
+        .map(|a| Stmt::Var {
+            name: a.clone(),
+            ty: F32,
+            init: Expr { kind: ExprKind::Float(0.0), ty: F32 },
+        })
+        .collect();
+    body_new.push(ky_loop);
+    for r in 0..B {
+        body_new.push(Stmt::Store {
+            ptr: Expr {
+                kind: ExprKind::Var(out_base.clone()),
+                ty: Ty::Ptr { inner: Box::new(F32), alias: Alias::Noalias },
+            },
+            idx: subst(out_idx, r),
+            value: Expr { kind: ExprKind::Var(accs[r as usize].clone()), ty: F32 },
+            len: (*out_len).clone(),
+        });
+    }
+    Some(Stmt::For {
+        name: ocb,
+        start: (*os).clone(),
+        end: (*oe).clone(),
+        step: Expr { kind: ExprKind::Int(B), ty: Ty::int(64, true) },
+        body: body_new,
+    })
+}
+
+/// Replace `Var(target)` with `(uadd Var(block) r)`.
+fn subst_var(e: &Expr, target: &str, block: &str, r: i128) -> Expr {
+    let kind = match &e.kind {
+        ExprKind::Var(n) if n == target => ExprKind::Bin(
+            BinOp::Add,
+            false,
+            Box::new(Expr { kind: ExprKind::Var(block.to_string()), ty: Ty::int(64, true) }),
+            Box::new(Expr { kind: ExprKind::Int(r), ty: Ty::int(64, true) }),
+        ),
+        ExprKind::Bin(op, c, a, b) => {
+            ExprKind::Bin(*op, *c, Box::new(subst_var(a, target, block, r)), Box::new(subst_var(b, target, block, r)))
+        }
+        ExprKind::Cmp(op, a, b) => ExprKind::Cmp(*op, Box::new(subst_var(a, target, block, r)), Box::new(subst_var(b, target, block, r))),
+        ExprKind::Cast(ty, a) => ExprKind::Cast(ty.clone(), Box::new(subst_var(a, target, block, r))),
+        ExprKind::Load { elem, ptr, idx, len } => ExprKind::Load {
+            elem: elem.clone(),
+            ptr: Box::new(subst_var(ptr, target, block, r)),
+            idx: Box::new(subst_var(idx, target, block, r)),
+            len: len.as_ref().map(|l| Box::new(subst_var(l, target, block, r))),
+        },
+        ExprKind::Call(name, args) => {
+            ExprKind::Call(name.clone(), args.iter().map(|a| subst_var(a, target, block, r)).collect())
+        }
+        other => other.clone(),
+    };
+    Expr { kind, ty: e.ty.clone() }
 }
 
 fn mentions(e: &Expr, name: &str) -> bool {

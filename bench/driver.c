@@ -14,6 +14,7 @@ void prefix(const float *, float *, int64_t);
 void stencil(const float *, float *, int64_t);
 void histogram(const uint8_t *, uint32_t *, int64_t);
 int64_t argmax(const float *, int64_t);
+void conv(const float *, const float *, float *);
 
 static double now(void) {
     struct timespec ts;
@@ -65,6 +66,13 @@ int main(int argc, char **argv) {
         }
         double t1 = now();
         for (int i = 0; i < N; i += 97) checksum += out[i];
+        printf("%.3f %.9g\n", (t1 - t0) * 1e9 / reps, checksum);
+    } else if (!strcmp(kernel, "conv")) {
+        conv(a, b, c);
+        double t0 = now();
+        for (int r = 0; r < reps; r++) conv(a, b, c);
+        double t1 = now();
+        for (int i = 0; i < 64 * 64 * 64; i++) checksum += c[i];
         printf("%.3f %.9g\n", (t1 - t0) * 1e9 / reps, checksum);
     } else if (!strcmp(kernel, "argmax")) {
         volatile int64_t sink = 0;
