@@ -23,6 +23,7 @@ pub struct Lowering<'c> {
     program: &'c Program,
     module: Module<'c>,
     vectorize: Option<u32>,
+    scan: Option<u32>,
     fast_math: bool,
 }
 
@@ -42,6 +43,7 @@ pub fn lower_to_mlir(program: &Program) -> Result<String, String> {
         program,
         module: Module::new(loc),
         vectorize: None,
+        scan: None,
         fast_math: false,
     };
     for f in &program.functions {
@@ -160,6 +162,7 @@ impl<'c> Lowering<'c> {
 
     fn function(&mut self, f: &Function) -> Result<(), String> {
         self.vectorize = f.schedule.vectorize;
+        self.scan = f.schedule.scan;
         self.fast_math = f.schedule.fast_math;
         let mut param_types = Vec::new();
         for (_, ty) in &f.params {
@@ -272,6 +275,18 @@ impl<'c> Lowering<'c> {
                     block.append_operation(scf::r#if(c, &[], then_region, else_region, self.loc));
                 }
                 Stmt::For { name, start, end, step, body } => {
+                    if let Some(n) = self.scan {
+                        if n >= 2
+                            && n.is_power_of_two()
+                            && matches!(start.kind, ExprKind::Int(0))
+                            && matches!(step.kind, ExprKind::Int(1))
+                        {
+                            if let Some((acc, px, po)) = scan_reduction(body, name) {
+                                self.scan_for(block, env, name, start, end, body, n, acc, px, po);
+                                continue;
+                            }
+                        }
+                    }
                     if let Some(n) = self.vectorize {
                         if matches!(start.kind, ExprKind::Int(0))
                             && matches!(step.kind, ExprKind::Int(1))
@@ -630,6 +645,164 @@ impl<'c> Lowering<'c> {
         block.append_operation(scf::r#for(rem_start_idx, end_idx, one_idx, rregion, self.loc));
     }
 
+    // Shift lanes right by `s`, filling from zero. Built from extract/insert
+    // elements: vector.shuffle's mask is an op property in MLIR 17, which
+    // melior's builder cannot set; element ops take the index as an operand.
+    fn vector_shift_right<'x>(
+        &self,
+        block: &'x Block<'c>,
+        v: Value<'c, '_>,
+        zero: Value<'c, 'x>,
+        s: u32,
+        n: u32,
+        ty: Type<'c>,
+    ) -> Value<'c, 'x> {
+        let f32t = Type::parse(self.ctx, "f32").unwrap();
+        let mut acc = zero;
+        for i in s..n {
+            let src = self.constant(block, &Ty::int(32, false), (i - s) as i128);
+            let dst = self.constant(block, &Ty::int(32, false), i as i128);
+            let elem: Value<'c, 'x> = block
+                .append_operation(OperationBuilder::new("llvm.extractelement", self.loc)
+                    .add_operands(&[v, src])
+                    .add_results(&[f32t])
+                    .build().expect("extractelement"))
+                .result(0).unwrap().into();
+            acc = block
+                .append_operation(OperationBuilder::new("llvm.insertelement", self.loc)
+                    .add_operands(&[acc, elem, dst])
+                    .add_results(&[ty])
+                    .build().expect("insertelement"))
+                .result(0).unwrap().into();
+        }
+        acc
+    }
+
+    fn vector_add<'x>(
+        &self,
+        block: &'x Block<'c>,
+        a: Value<'c, '_>,
+        b: Value<'c, '_>,
+        ty: Type<'c>,
+    ) -> Value<'c, 'x> {
+        let op = OperationBuilder::new("arith.addf", self.loc)
+            .add_operands(&[a, b])
+            .add_results(&[ty])
+            .build()
+            .expect("vector add");
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn scan_for<'a>(
+        &self,
+        block: &Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        name: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &[Stmt],
+        n: u32,
+        acc: &str,
+        px: &Expr,
+        po: &Expr,
+    ) {
+        let i64t = Ty::int(64, true);
+        let f32t = Ty::Float { bits: 32 };
+        let s = self.expr(block, env, start);
+        let e = self.expr(block, env, end);
+        let nv = self.constant(block, &i64t, n as i128);
+        let diff: Value<'c, '_> = block
+            .append_operation(arith::subi(e, s, self.loc))
+            .result(0).unwrap().into();
+        let trip: Value<'c, '_> = block
+            .append_operation(arith::divui(diff, nv, self.loc))
+            .result(0).unwrap().into();
+        let zero = self.constant(block, &i64t, 0);
+        let one = self.constant(block, &i64t, 1);
+        let zero_idx = self.index_cast(block, zero, true);
+        let one_idx = self.index_cast(block, one, true);
+        let trip_idx = self.index_cast(block, trip, true);
+        let vec_ty = Type::parse(self.ctx, &format!("vector<{n}xf32>")).expect("vector type");
+        let align = IntegerAttribute::new((4 * n) as i64, IntegerType::new(self.ctx, 64).into());
+        let opts = llvm::LoadStoreOptions::new().align(Some(align));
+        let vb = Block::new(&[(self.index_ty(), self.loc)]);
+        {
+            let j: Value<'c, '_> = vb.argument(0).unwrap().into();
+            let j64 = self.index_cast(&vb, j, false);
+            let off: Value<'c, '_> = vb.append_operation(arith::muli(j64, nv, self.loc))
+                .result(0).unwrap().into();
+            let iv: Value<'c, '_> = vb.append_operation(arith::addi(s, off, self.loc))
+                .result(0).unwrap().into();
+            self.store_var(&vb, env, name, iv, &i64t);
+
+            let ba = self.expr(&vb, env, px);
+            let bo = self.expr(&vb, env, po);
+            let aa = self.address_value(&vb, ba, iv, &f32t);
+            let ao = self.address_value(&vb, bo, iv, &f32t);
+            let va: Value<'c, '_> = vb
+                .append_operation(llvm::load(self.ctx, aa, vec_ty, self.loc, opts))
+                .result(0).unwrap().into();
+            let zero_vec: Value<'c, '_> = {
+                let attr = Attribute::parse(self.ctx, &format!("dense<0.0> : vector<{n}xf32>"))
+                    .expect("dense zero vector");
+                vb.append_operation(arith::constant(self.ctx, attr, self.loc))
+                    .result(0).unwrap().into()
+            };
+            // Hillis-Steele inclusive scan within the vector, doubling the
+            // shift each round; shifted-in lanes are initial zeros.
+            let mut inc = va;
+            let mut shift = 1u32;
+            while shift < n {
+                let sh = self.vector_shift_right(&vb, inc, zero_vec, shift, n, vec_ty);
+                inc = self.vector_add(&vb, inc, sh, vec_ty);
+                shift *= 2;
+            }
+            // Exclusive scan: shift the inclusive result right by one lane.
+            let excl = self.vector_shift_right(&vb, inc, zero_vec, 1, n, vec_ty);
+            let carry: Value<'c, '_> = self.load_var(&vb, env, acc, &f32t);
+            let carryv: Value<'c, '_> = vb
+                .append_operation(OperationBuilder::new("vector.broadcast", self.loc)
+                    .add_operands(&[carry])
+                    .add_results(&[vec_ty])
+                    .build().expect("vector broadcast"))
+                .result(0).unwrap().into();
+            let outv = self.vector_add(&vb, excl, carryv, vec_ty);
+            vb.append_operation(llvm::store(self.ctx, outv, ao, self.loc, opts));
+            let last: Value<'c, '_> = {
+                let idx = self.constant(&vb, &Ty::int(32, false), (n - 1) as i128);
+                vb.append_operation(OperationBuilder::new("llvm.extractelement", self.loc)
+                    .add_operands(&[inc, idx])
+                    .add_results(&[self.ty(&f32t)])
+                    .build().expect("last lane extract"))
+                    .result(0).unwrap().into()
+            };
+            let newcarry: Value<'c, '_> = vb.append_operation(arith::addf(carry, last, self.loc))
+                .result(0).unwrap().into();
+            self.store_var(&vb, env, acc, newcarry, &f32t);
+            vb.append_operation(scf::r#yield(&[], self.loc));
+        }
+        let mut vregion = Region::new();
+        vregion.append_block(vb);
+        block.append_operation(scf::r#for(zero_idx, trip_idx, one_idx, vregion, self.loc));
+
+        let scaled: Value<'c, '_> = block.append_operation(arith::muli(trip, nv, self.loc))
+            .result(0).unwrap().into();
+        let rem_start: Value<'c, '_> = block.append_operation(arith::addi(s, scaled, self.loc))
+            .result(0).unwrap().into();
+        let rem_start_idx = self.index_cast(block, rem_start, true);
+        let end_idx = self.index_cast(block, e, true);
+        let rb = Block::new(&[(self.index_ty(), self.loc)]);
+        {
+            let iv = self.index_cast(&rb, rb.argument(0).unwrap().into(), false);
+            self.store_var(&rb, env, name, iv, &i64t);
+            self.stmts(&rb, env, body);
+            rb.append_operation(scf::r#yield(&[], self.loc));
+        }
+        let mut rregion = Region::new();
+        rregion.append_block(rb);
+        block.append_operation(scf::r#for(rem_start_idx, end_idx, one_idx, rregion, self.loc));
+    }
+
     fn expr<'a, 'b>(
         &self,
         block: &'b Block<'c>,
@@ -963,6 +1136,37 @@ impl<'c> Lowering<'c> {
         self.assert(block, ok, "krux: integer overflow");
         value
     }
+}
+
+fn scan_reduction<'a>(body: &'a [Stmt], iv: &str) -> Option<(&'a str, &'a Expr, &'a Expr)> {
+    if body.len() != 3 {
+        return None;
+    }
+    let f32t = Ty::Float { bits: 32 };
+    let Stmt::Var { name: v, ty, init } = &body[0] else { return None };
+    if *ty != f32t {
+        return None;
+    }
+    let ExprKind::Load { elem, ptr: px, idx, len: None } = &init.kind else { return None };
+    if *elem != f32t || !matches!(&idx.kind, ExprKind::Var(n) if n == iv) {
+        return None;
+    }
+    let Stmt::Store { ptr: po, idx: oidx, value, len: None } = &body[1] else { return None };
+    if !matches!(&oidx.kind, ExprKind::Var(n) if n == iv) {
+        return None;
+    }
+    let ExprKind::Var(acc) = &value.kind else { return None };
+    let Stmt::Set { name: set_acc, expr } = &body[2] else { return None };
+    if set_acc != acc {
+        return None;
+    }
+    let ExprKind::Bin(BinOp::FAdd, _, lhs, rhs) = &expr.kind else { return None };
+    if !matches!(&lhs.kind, ExprKind::Var(n) if n == acc)
+        || !matches!(&rhs.kind, ExprKind::Var(n) if n == v)
+    {
+        return None;
+    }
+    Some((acc.as_str(), px.as_ref(), po))
 }
 
 fn vector_reduction<'a>(body: &'a [Stmt], iv: &str) -> Option<(String, &'a Expr, &'a Expr)> {

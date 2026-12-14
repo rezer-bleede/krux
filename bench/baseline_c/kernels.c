@@ -20,6 +20,8 @@ void matmul(const float * restrict a, const float * restrict b, float * restrict
 }
 
 void prefix(const float * restrict x, float * restrict out, int64_t n) {
+    // Same declared reassociation license as (schedule (fastmath)) in prefix.kx.
+#pragma clang fp reassociate(on)
     float s = 0.0f;
     for (int64_t i = 0; i < n; i++) {
         float v = x[i];

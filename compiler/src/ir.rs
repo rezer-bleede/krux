@@ -220,6 +220,7 @@ pub enum Bound {
 pub struct Schedule {
     pub unroll: Option<u32>,
     pub vectorize: Option<u32>,
+    pub scan: Option<u32>,
     pub fast_math: bool,
 }
 
@@ -644,6 +645,12 @@ fn parse_function(args: &[Sexp]) -> Result<Function, String> {
                                     .parse().map_err(|_| "bad vectorize factor".to_string())?,
                             );
                         }
+                        "scan" => {
+                            schedule.scan = Some(
+                                fa[0].atom().ok_or("expected scan factor")?
+                                    .parse().map_err(|_| "bad scan factor".to_string())?,
+                            );
+                        }
                         "fastmath" => schedule.fast_math = true,
                         _ => return Err(format!("unknown schedule fact {fh}")),
                     }
@@ -982,13 +989,20 @@ pub fn to_sexps(program: &Program) -> Vec<Sexp> {
                     .collect(),
             ));
         }
-        if f.schedule.unroll.is_some() || f.schedule.vectorize.is_some() || f.schedule.fast_math {
+        if f.schedule.unroll.is_some()
+            || f.schedule.vectorize.is_some()
+            || f.schedule.scan.is_some()
+            || f.schedule.fast_math
+        {
             let mut facts = vec![Sexp::Atom("schedule".into())];
             if let Some(n) = f.schedule.unroll {
                 facts.push(Sexp::List(vec![Sexp::Atom("unroll".into()), Sexp::Atom(n.to_string())]));
             }
             if let Some(n) = f.schedule.vectorize {
                 facts.push(Sexp::List(vec![Sexp::Atom("vectorize".into()), Sexp::Atom(n.to_string())]));
+            }
+            if let Some(n) = f.schedule.scan {
+                facts.push(Sexp::List(vec![Sexp::Atom("scan".into()), Sexp::Atom(n.to_string())]));
             }
             if f.schedule.fast_math {
                 facts.push(Sexp::List(vec![Sexp::Atom("fastmath".into())]));

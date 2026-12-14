@@ -389,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn m6b_scan_lowering() {
+        let p = fixture("scan.kx");
+        assert_eq!(p.functions[0].schedule.scan, Some(4));
+        assert!(p.functions[0].schedule.fast_math);
+        assert_eq!(codec::decode(&codec::encode(&p)).unwrap(), p);
+        let mlir = lower::lower_to_mlir(&p).unwrap();
+        assert!(mlir.contains("llvm.extractelement"), "{mlir}");
+        assert!(mlir.contains("llvm.insertelement"), "{mlir}");
+        assert!(mlir.contains("vector.broadcast"), "{mlir}");
+        let llvm = mlir_and_llvm(&p).unwrap().1;
+        assert!(llvm.contains("extractelement"), "{llvm}");
+        assert!(llvm.contains("insertelement"), "{llvm}");
+    }
+
+    #[test]
     fn m6_reduction_interchange() {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut p = parse_path(&format!("{root}/../bench/kernels/matmul.kx"));
