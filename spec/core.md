@@ -95,8 +95,11 @@ lowering emits alignment/no-wrap attributes where MLIR models them. M4 schedule 
 
 * Implemented: M0 pipeline, M1 explicit array stride/align, M2 effects/ownership checks, M3
   interval verifier, M4 schedule facts.
-* M5 (SIMD/GPU placement, Cranelift debug path) is not implemented. The brief forbids custom
-  codegen and names MLIR/LLVM as the only backend; Cranelift would be a second code generator and
-  GPU placement needs a GPU runtime and target that the core spec does not define.
+* M5 SIMD is implemented: a declared `(vectorize N)` schedule lowers dot-product reductions to
+  vector loads/multiplies and a loop-carried vector accumulator. With `(fastmath)`, lanes are
+  independent and the sum is reassociated (checksums may differ from strict IEEE baselines);
+  without it, an ordered reduction preserves exact IEEE summation order. GPU placement and a
+  Cranelift debug path remain unimplemented: the brief forbids a second code generator and defines
+  no GPU target.
 * Future verifier work: richer refinement predicates and an SMT backend; per-loop transform-dialect
   schedules instead of the current function-wide backend flags.

@@ -2,6 +2,7 @@
   (fn dot ((a (ptr f32 noalias)) (b (ptr f32 noalias)) (n i64)) f32
     (effects pure)
     (bounds a n) (bounds b n)
+    (schedule (vectorize 4) (fastmath))
     ((var s f32 (f32 0))
      (for i i64 0 n 1
        ((set s (fadd s (fmul (load f32 a i) (load f32 b i))))))

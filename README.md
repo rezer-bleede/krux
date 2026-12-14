@@ -10,7 +10,7 @@ versioned binary graph (`.kxir`); `.kx` S-expressions are the agent-facing assem
 - `runtime/` — reserved for the future runtime
 - `tests/` — reserved for external golden tests (unit tests live in `compiler/src/main.rs`)
 - `bench/` — five kernels with C and Rust baselines and a shared timing driver
-- `docs/decisions.md`, `docs/milestones/` — design decisions and milestone reports (M0–M4)
+- `docs/decisions.md`, `docs/milestones/` — design decisions and milestone reports (M0–M5)
 - `tests/*.kx` — golden fixtures for strided arrays, effects/ownership violations, and schedules
 
 ## Build and test
@@ -33,8 +33,9 @@ python3 bench/run.py
 - M2: effect enforcement, linear owned pointers, bounds/ownership facts.
 - M3: `kruxc verify` interval proofs for unchecked bounds.
 - M4: `(schedule (unroll N) (fastmath))` facts driving final codegen flags.
-- M5: not implemented. GPU placement and Cranelift conflict with the MLIR/LLVM-only brief; SIMD
-  needs explicit MLIR vector IR, not a compiler flag. See `spec/core.md` §7.
+- M5: SIMD reductions via `(schedule (vectorize N) (fastmath))`; dot is ~4× faster than both
+  baselines with declared reassociation. GPU/Cranelift deferred (MLIR/LLVM-only brief).
+  See `docs/milestones/m5.md`.
 
 Requires Rust stable (rustup) and Homebrew LLVM/MLIR 17 to build melior. To get Rust-parity codegen,
 point `KRUX_LLVM_PREFIX` at an LLVM 23 install; `bench/run.py` auto-detects

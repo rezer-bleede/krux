@@ -3,7 +3,7 @@
 use crate::ir::*;
 
 const MAGIC: &[u8; 4] = b"KXIR";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 
 struct Writer(Vec<u8>);
 
@@ -516,6 +516,7 @@ pub fn encode(program: &Program) -> Vec<u8> {
             write_bound(&mut w, b);
         }
         w.u64(f.schedule.unroll.unwrap_or(0) as u64);
+        w.u64(f.schedule.vectorize.unwrap_or(0) as u64);
         w.u8(f.schedule.fast_math as u8);
         w.u64(f.obligations as u64);
         write_stmts(&mut w, &f.body);
@@ -580,8 +581,10 @@ pub fn decode(bytes: &[u8]) -> Result<Program, String> {
             bounds.push((r.str()?, read_bound(&mut r)?));
         }
         let unroll = r.u64()? as u32;
+        let vectorize = r.u64()? as u32;
         let schedule = Schedule {
             unroll: if unroll == 0 { None } else { Some(unroll) },
+            vectorize: if vectorize == 0 { None } else { Some(vectorize) },
             fast_math: r.u8()? != 0,
         };
         let obligations = r.u64()? as usize;

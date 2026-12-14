@@ -67,7 +67,9 @@ Function-level `(schedule (unroll N) (fastmath))` facts drive the final clang fl
 codegen and no transform-dialect dependency; this is deliberately crude (one factor for the whole
 function) and is the first thing to replace with per-loop MLIR transform schedules.
 
-## D14 — M5 deferred
-GPU placement and a Cranelift debug path are not implemented: the brief mandates MLIR/LLVM only,
-and there is no GPU target/runtime in the core spec. SIMD through MLIR vector dialect is the next
-real performance step, not a backend flag.
+## D14 — M5 SIMD, GPU/Cranelift deferred
+A `(vectorize N)` schedule lowers reduction loops to `llvm.load` of vector types plus `arith.mulf`
+and a loop-carried vector accumulator, reduced with `vector.reduction <add>`. Without fastmath the
+ordered intrinsic keeps strict IEEE order; with `(fastmath)` lanes are independent and reassociated,
+which is the only mode that beats the backend's scalar codegen. GPU placement and Cranelift remain
+out of scope: the brief mandates MLIR/LLVM only and defines no GPU target.

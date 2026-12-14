@@ -115,6 +115,7 @@ fn mlir_and_llvm(program: &ir::Program) -> Result<(String, String), String> {
             "--convert-func-to-llvm",
             "--convert-cf-to-llvm",
             "--convert-arith-to-llvm",
+            "--convert-vector-to-llvm",
             "--reconcile-unrealized-casts",
         ],
         Some(&mlir),
@@ -350,5 +351,28 @@ mod tests {
         let mut reparsed = ir::parse_program(&sexpr::parse(&text).unwrap()).unwrap();
         ir::check(&mut reparsed).unwrap();
         assert_eq!(reparsed, p);
+    }
+
+    #[test]
+    fn m5_vector_lowering() {
+        let p = fixture("vector.kx");
+        assert_eq!(p.functions[0].schedule.vectorize, Some(4));
+        assert_eq!(codec::decode(&codec::encode(&p)).unwrap(), p);
+        let mlir = lower::lower_to_mlir(&p).unwrap();
+        assert!(mlir.contains("llvm.intr.vector.reduce.fadd"), "{mlir}");
+        assert!(mlir.contains("vector<4xf32>"), "{mlir}");
+        let llvm = mlir_and_llvm(&p).unwrap().1;
+        assert!(llvm.contains("llvm.vector.reduce.fadd"), "{llvm}");
+    }
+
+    #[test]
+    fn m5_fastmath_vector_accumulator() {
+        let p = fixture("vector_fast.kx");
+        assert!(p.functions[0].schedule.fast_math);
+        let mlir = lower::lower_to_mlir(&p).unwrap();
+        assert!(mlir.contains("vector.reduction"), "{mlir}");
+        assert!(mlir.contains("dense<") && mlir.contains("vector<4xf32>"), "{mlir}");
+        let llvm = mlir_and_llvm(&p).unwrap().1;
+        assert!(llvm.contains("llvm.vector.reduce.fadd"), "{llvm}");
     }
 }

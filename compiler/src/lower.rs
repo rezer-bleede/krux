@@ -7,7 +7,7 @@ use melior::{
     ir::{
         Block, Location, Module, Operation, Region, Type, Value, ValueLike,
         attribute::{
-            FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute, StringAttribute,
+            Attribute, FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute, StringAttribute,
             TypeAttribute,
         },
         operation::OperationBuilder,
@@ -22,6 +22,8 @@ pub struct Lowering<'c> {
     loc: Location<'c>,
     program: &'c Program,
     module: Module<'c>,
+    vectorize: Option<u32>,
+    fast_math: bool,
 }
 
 pub fn lower_to_mlir(program: &Program) -> Result<String, String> {
@@ -36,6 +38,8 @@ pub fn lower_to_mlir(program: &Program) -> Result<String, String> {
         loc,
         program,
         module: Module::new(loc),
+        vectorize: None,
+        fast_math: false,
     };
     for f in &program.functions {
         lowering.function(f)?;
@@ -152,6 +156,8 @@ impl<'c> Lowering<'c> {
     }
 
     fn function(&mut self, f: &Function) -> Result<(), String> {
+        self.vectorize = f.schedule.vectorize;
+        self.fast_math = f.schedule.fast_math;
         let mut param_types = Vec::new();
         for (_, ty) in &f.params {
             param_types.push(self.ty(ty));
@@ -244,6 +250,16 @@ impl<'c> Lowering<'c> {
                     block.append_operation(scf::r#if(c, &[], then_region, else_region, self.loc));
                 }
                 Stmt::For { name, start, end, step, body } => {
+                    if let Some(n) = self.vectorize {
+                        if matches!(start.kind, ExprKind::Int(0))
+                            && matches!(step.kind, ExprKind::Int(1))
+                        {
+                            if let Some((acc, pa, pb)) = vector_reduction(body, name) {
+                                self.vector_for(block, env, name, start, end, body, n, &acc, pa, pb);
+                                continue;
+                            }
+                        }
+                    }
                     let i64ty = Ty::int(64, true);
                     let s = self.expr(block, env, start);
                     let e = self.expr(block, env, end);
@@ -420,6 +436,176 @@ impl<'c> Lowering<'c> {
             );
             block.append_operation(op).result(0).unwrap().into()
         }
+    }
+
+    fn address_value<'x>(
+        &self,
+        block: &'x Block<'c>,
+        base: Value<'c, '_>,
+        iv: Value<'c, '_>,
+        elem: &Ty,
+    ) -> Value<'c, 'x> {
+        let op = llvm::get_element_ptr_dynamic::<1>(
+            self.ctx,
+            base,
+            &[iv],
+            self.ty(elem),
+            llvm::r#type::opaque_pointer(self.ctx),
+            self.loc,
+        );
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn index_cast<'x>(&self, block: &'x Block<'c>, value: Value<'c, '_>, to_index: bool) -> Value<'c, 'x> {
+        let target = if to_index { self.index_ty() } else { self.ty(&Ty::int(64, true)) };
+        let op = OperationBuilder::new("arith.index_cast", self.loc)
+            .add_operands(&[value])
+            .add_results(&[target])
+            .build()
+            .expect("index_cast");
+        block.append_operation(op).result(0).unwrap().into()
+    }
+
+    fn vector_for<'a>(
+        &self,
+        block: &Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        name: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &[Stmt],
+        n: u32,
+        acc: &str,
+        pa: &Expr,
+        pb: &Expr,
+    ) {
+        let i64t = Ty::int(64, true);
+        let f32t = Ty::Float { bits: 32 };
+        let s = self.expr(block, env, start);
+        let e = self.expr(block, env, end);
+        let nv = self.constant(block, &i64t, n as i128);
+        let diff: Value<'c, '_> = block
+            .append_operation(arith::subi(e, s, self.loc))
+            .result(0).unwrap().into();
+        let trip: Value<'c, '_> = block
+            .append_operation(arith::divui(diff, nv, self.loc))
+            .result(0).unwrap().into();
+        let zero = self.constant(block, &i64t, 0);
+        let one = self.constant(block, &i64t, 1);
+        let zero_idx = self.index_cast(block, zero, true);
+        let one_idx = self.index_cast(block, one, true);
+        let trip_idx = self.index_cast(block, trip, true);
+
+        let vec_ty = Type::parse(self.ctx, &format!("vector<{n}xf32>")).expect("vector type");
+        let align = IntegerAttribute::new((4 * n) as i64, IntegerType::new(self.ctx, 64).into());
+        let load_opts = llvm::LoadStoreOptions::new().align(Some(align));
+
+        // Without fastmath the accumulator is the intrinsic's start value, so full
+        // blocks sum left-to-right exactly like the scalar loop. With a declared
+        // fastmath fact, independent vector lanes break the dependency chain.
+        let fast = self.fast_math;
+        let vac_init: Value<'c, '_> = if fast {
+            let attr = Attribute::parse(self.ctx, &format!("dense<0.0> : vector<{n}xf32>"))
+                .expect("dense zero vector");
+            block
+                .append_operation(arith::constant(self.ctx, attr, self.loc))
+                .result(0).unwrap().into()
+        } else {
+            zero
+        };
+        let mut block_args = vec![(self.index_ty(), self.loc)];
+        if fast {
+            block_args.push((vec_ty, self.loc));
+        }
+        let vb = Block::new(&block_args);
+        {
+            let j: Value<'c, '_> = vb.argument(0).unwrap().into();
+            let j64 = self.index_cast(&vb, j, false);
+            let off: Value<'c, '_> = vb
+                .append_operation(arith::muli(j64, nv, self.loc))
+                .result(0).unwrap().into();
+            let iv: Value<'c, '_> = vb
+                .append_operation(arith::addi(s, off, self.loc))
+                .result(0).unwrap().into();
+            self.store_var(&vb, env, name, iv, &i64t);
+            let ba = self.expr(&vb, env, pa);
+            let bb = self.expr(&vb, env, pb);
+            let aa = self.address_value(&vb, ba, iv, &f32t);
+            let ab = self.address_value(&vb, bb, iv, &f32t);
+            let va: Value<'c, '_> = vb
+                .append_operation(llvm::load(self.ctx, aa, vec_ty, self.loc, load_opts))
+                .result(0).unwrap().into();
+            let vbv: Value<'c, '_> = vb
+                .append_operation(llvm::load(self.ctx, ab, vec_ty, self.loc, load_opts))
+                .result(0).unwrap().into();
+            let prod: Value<'c, '_> = vb
+                .append_operation(OperationBuilder::new("arith.mulf", self.loc)
+                    .add_operands(&[va, vbv])
+                    .add_results(&[vec_ty])
+                    .build().expect("vector multiply"))
+                .result(0).unwrap().into();
+            if fast {
+                let vacc: Value<'c, '_> = vb.argument(1).unwrap().into();
+                let sum: Value<'c, '_> = vb
+                    .append_operation(arith::addf(vacc, prod, self.loc))
+                    .result(0).unwrap().into();
+                vb.append_operation(scf::r#yield(&[sum], self.loc));
+            } else {
+                let accv = self.load_var(&vb, env, acc, &f32t);
+                let sum: Value<'c, '_> = vb
+                    .append_operation(OperationBuilder::new("llvm.intr.vector.reduce.fadd", self.loc)
+                        .add_operands(&[accv, prod])
+                        .add_results(&[self.ty(&f32t)])
+                        .build().expect("ordered vector reduction"))
+                    .result(0).unwrap().into();
+                self.store_var(&vb, env, acc, sum, &f32t);
+                vb.append_operation(scf::r#yield(&[], self.loc));
+            }
+        }
+        let mut vregion = Region::new();
+        vregion.append_block(vb);
+        if fast {
+            let op = OperationBuilder::new("scf.for", self.loc)
+                .add_operands(&[zero_idx, trip_idx, one_idx, vac_init])
+                .add_regions([vregion])
+                .add_results(&[vec_ty])
+                .build().expect("scf.for with vector accumulator");
+            let vacc: Value<'c, '_> = block.append_operation(op).result(0).unwrap().into();
+            let kind = Attribute::parse(self.ctx, "#vector.kind<add>").expect("vector kind");
+            let red: Value<'c, '_> = block
+                .append_operation(OperationBuilder::new("vector.reduction", self.loc)
+                    .add_operands(&[vacc])
+                    .add_results(&[self.ty(&f32t)])
+                    .add_attributes(&[(melior::ir::Identifier::new(self.ctx, "kind"), kind.into())])
+                    .build().expect("vector reduction"))
+                .result(0).unwrap().into();
+            let accv = self.load_var(block, env, acc, &f32t);
+            let sum: Value<'c, '_> = block
+                .append_operation(arith::addf(accv, red, self.loc))
+                .result(0).unwrap().into();
+            self.store_var(block, env, acc, sum, &f32t);
+        } else {
+            block.append_operation(scf::r#for(zero_idx, trip_idx, one_idx, vregion, self.loc));
+        }
+
+        let scaled: Value<'c, '_> = block
+            .append_operation(arith::muli(trip, nv, self.loc))
+            .result(0).unwrap().into();
+        let rem_start: Value<'c, '_> = block
+            .append_operation(arith::addi(s, scaled, self.loc))
+            .result(0).unwrap().into();
+        let rem_start_idx = self.index_cast(block, rem_start, true);
+        let end_idx = self.index_cast(block, e, true);
+        let rb = Block::new(&[(self.index_ty(), self.loc)]);
+        {
+            let iv = self.index_cast(&rb, rb.argument(0).unwrap().into(), false);
+            self.store_var(&rb, env, name, iv, &i64t);
+            self.stmts(&rb, env, body);
+            rb.append_operation(scf::r#yield(&[], self.loc));
+        }
+        let mut rregion = Region::new();
+        rregion.append_block(rb);
+        block.append_operation(scf::r#for(rem_start_idx, end_idx, one_idx, rregion, self.loc));
     }
 
     fn expr<'a, 'b>(
@@ -755,6 +941,33 @@ impl<'c> Lowering<'c> {
         self.assert(block, ok, "krux: integer overflow");
         value
     }
+}
+
+fn vector_reduction<'a>(body: &'a [Stmt], iv: &str) -> Option<(String, &'a Expr, &'a Expr)> {
+    if body.len() != 1 {
+        return None;
+    }
+    let Stmt::Set { name, expr } = &body[0] else { return None };
+    let ExprKind::Bin(BinOp::FAdd, _, lhs, rhs) = &expr.kind else { return None };
+    let ExprKind::Var(acc) = &lhs.kind else { return None };
+    if acc != name {
+        return None;
+    }
+    let ExprKind::Bin(BinOp::FMul, _, a, b) = &rhs.kind else { return None };
+    let (
+        ExprKind::Load { elem: ea, ptr: pa, idx: ia, .. },
+        ExprKind::Load { elem: eb, ptr: pb, idx: ib, .. },
+    ) = (&a.kind, &b.kind) else { return None };
+    let f32t = Ty::Float { bits: 32 };
+    if *ea != f32t || *eb != f32t {
+        return None;
+    }
+    if !matches!(&ia.kind, ExprKind::Var(v) if v == iv)
+        || !matches!(&ib.kind, ExprKind::Var(v) if v == iv)
+    {
+        return None;
+    }
+    Some((name.clone(), pa.as_ref(), pb.as_ref()))
 }
 
 fn collect_locals(stmts: &[Stmt], out: &mut Vec<(String, Ty)>, seen: &mut HashSet<String>) {
