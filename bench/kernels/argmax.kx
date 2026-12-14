@@ -1,0 +1,12 @@
+(module
+  (fn argmax ((a (ptr f32 noalias)) (n i64)) i64
+    (effects pure)
+    (bounds a n)
+    ((var bi i64 (i64 0))
+     (var bv f32 (load f32 a (i64 0)))
+     (for i i64 1 n 1
+       ((if (fgt (load f32 a i) bv)
+          ((set bv (load f32 a i))
+           (set bi i))
+          ())))
+     (ret bi))))

@@ -404,6 +404,17 @@ mod tests {
     }
 
     #[test]
+    fn m6c_argmax_lowering() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut p = parse_path(&format!("{root}/../bench/kernels/argmax.kx"));
+        ir::check(&mut p).unwrap();
+        let mlir = lower::lower_to_mlir(&p).unwrap();
+        assert!(mlir.contains("arith.cmpf"), "{mlir}");
+        assert!(mlir.contains("arith.select"), "{mlir}");
+        assert_eq!(codec::decode(&codec::encode(&p)).unwrap(), p);
+    }
+
+    #[test]
     fn m6_reduction_interchange() {
         let root = env!("CARGO_MANIFEST_DIR");
         let mut p = parse_path(&format!("{root}/../bench/kernels/matmul.kx"));

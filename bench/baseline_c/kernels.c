@@ -35,6 +35,15 @@ void stencil(const float * restrict x, float * restrict y, int64_t n) {
         y[i] = 0.33333334f * (x[i - 1] + x[i] + x[i + 1]);
 }
 
+int64_t argmax(const float * restrict a, int64_t n) {
+    int64_t bi = 0;
+    float bv = a[0];
+    for (int64_t i = 1; i < n; i++) {
+        if (a[i] > bv) { bv = a[i]; bi = i; }
+    }
+    return bi;
+}
+
 void histogram(const uint8_t * restrict data, uint32_t *hist, int64_t n) {
     for (int64_t i = 0; i < n; i++) hist[data[i]]++;
 }

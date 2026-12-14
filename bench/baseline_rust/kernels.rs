@@ -44,6 +44,22 @@ pub extern "C" fn stencil(x: *const f32, y: *mut f32, n: i64) {
 }
 
 #[no_mangle]
+pub extern "C" fn argmax(a: *const f32, n: i64) -> i64 {
+    let mut bi: i64 = 0;
+    let mut bv = unsafe { *a };
+    for i in 1..n {
+        unsafe {
+            let v = *a.offset(i as isize);
+            if v > bv {
+                bv = v;
+                bi = i;
+            }
+        }
+    }
+    bi
+}
+
+#[no_mangle]
 pub extern "C" fn histogram(data: *const u8, hist: *mut u32, n: i64) {
     for i in 0..n as isize {
         unsafe {

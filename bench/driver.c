@@ -13,6 +13,7 @@ void matmul(const float *, const float *, float *);
 void prefix(const float *, float *, int64_t);
 void stencil(const float *, float *, int64_t);
 void histogram(const uint8_t *, uint32_t *, int64_t);
+int64_t argmax(const float *, int64_t);
 
 static double now(void) {
     struct timespec ts;
@@ -64,6 +65,14 @@ int main(int argc, char **argv) {
         }
         double t1 = now();
         for (int i = 0; i < N; i += 97) checksum += out[i];
+        printf("%.3f %.9g\n", (t1 - t0) * 1e9 / reps, checksum);
+    } else if (!strcmp(kernel, "argmax")) {
+        volatile int64_t sink = 0;
+        for (int r = 0; r < 3; r++) sink = argmax(a, DOT_N);
+        double t0 = now();
+        for (int r = 0; r < reps; r++) sink = argmax(a, DOT_N);
+        double t1 = now();
+        checksum = (double)sink;
         printf("%.3f %.9g\n", (t1 - t0) * 1e9 / reps, checksum);
     } else if (!strcmp(kernel, "histogram")) {
         uint8_t *data = (uint8_t *)a;

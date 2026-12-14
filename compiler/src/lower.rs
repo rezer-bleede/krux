@@ -287,6 +287,12 @@ impl<'c> Lowering<'c> {
                             }
                         }
                     }
+                    if matches!(step.kind, ExprKind::Int(1)) {
+                        if let Some((bv, bi, ptr)) = argmax_reduction(body, name) {
+                            self.argmax_for(block, env, name, start, end, body, bv, bi, ptr);
+                            continue;
+                        }
+                    }
                     if let Some(n) = self.vectorize {
                         if matches!(start.kind, ExprKind::Int(0))
                             && matches!(step.kind, ExprKind::Int(1))
@@ -803,6 +809,104 @@ impl<'c> Lowering<'c> {
         block.append_operation(scf::r#for(rem_start_idx, end_idx, one_idx, rregion, self.loc));
     }
 
+    // Block argmax: four elements at a time, block-local first maximum kept
+    // with strict >, then merged into the running best with strict >. Blocks
+    // ascend, so first-index tie-breaking matches the scalar loop exactly.
+    fn argmax_for<'a>(
+        &self,
+        block: &Block<'c>,
+        env: &HashMap<String, Value<'c, 'a>>,
+        name: &str,
+        start: &Expr,
+        end: &Expr,
+        body: &[Stmt],
+        bv_name: &str,
+        bi_name: &str,
+        ptr: &Expr,
+    ) {
+        let i64t = Ty::int(64, true);
+        let f32t = Ty::Float { bits: 32 };
+        let s = self.expr(block, env, start);
+        let e = self.expr(block, env, end);
+        let four = self.constant(block, &i64t, 4);
+        let diff: Value<'c, '_> = block.append_operation(arith::subi(e, s, self.loc))
+            .result(0).unwrap().into();
+        let trip: Value<'c, '_> = block.append_operation(arith::divui(diff, four, self.loc))
+            .result(0).unwrap().into();
+        let zero = self.constant(block, &i64t, 0);
+        let one = self.constant(block, &i64t, 1);
+        let zero_idx = self.index_cast(block, zero, true);
+        let one_idx = self.index_cast(block, one, true);
+        let trip_idx = self.index_cast(block, trip, true);
+        let load_opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(
+            4,
+            IntegerType::new(self.ctx, 64).into(),
+        )));
+        let base = self.expr(block, env, ptr);
+        let vb = Block::new(&[(self.index_ty(), self.loc)]);
+        {
+            let j: Value<'c, '_> = vb.argument(0).unwrap().into();
+            let j64 = self.index_cast(&vb, j, false);
+            let off: Value<'c, '_> = vb.append_operation(arith::muli(j64, four, self.loc))
+                .result(0).unwrap().into();
+            let b: Value<'c, '_> = vb.append_operation(arith::addi(s, off, self.loc))
+                .result(0).unwrap().into();
+            self.store_var(&vb, env, name, b, &i64t);
+            let load_at = |idx: Value<'c, '_>| -> Value<'c, '_> {
+                let addr = self.address_value(&vb, base, idx, &f32t);
+                vb.append_operation(llvm::load(self.ctx, addr, self.ty(&f32t), self.loc, load_opts))
+                    .result(0).unwrap().into()
+            };
+            let mut m = load_at(b);
+            let mut mi = b;
+            for t in 1..4i128 {
+                let tc = self.constant(&vb, &i64t, t);
+                let idx: Value<'c, '_> = vb.append_operation(arith::addi(b, tc, self.loc))
+                    .result(0).unwrap().into();
+                let v = load_at(idx);
+                let c: Value<'c, '_> = vb
+                    .append_operation(arith::cmpf(self.ctx, arith::CmpfPredicate::Ogt, v, m, self.loc))
+                    .result(0).unwrap().into();
+                m = vb.append_operation(arith::select(c, v, m, self.loc))
+                    .result(0).unwrap().into();
+                mi = vb.append_operation(arith::select(c, idx, mi, self.loc))
+                    .result(0).unwrap().into();
+            }
+            let bv = self.load_var(&vb, env, bv_name, &f32t);
+            let bi = self.load_var(&vb, env, bi_name, &i64t);
+            let c: Value<'c, '_> = vb
+                .append_operation(arith::cmpf(self.ctx, arith::CmpfPredicate::Ogt, m, bv, self.loc))
+                .result(0).unwrap().into();
+            let nbv = vb.append_operation(arith::select(c, m, bv, self.loc))
+                .result(0).unwrap().into();
+            let nbi = vb.append_operation(arith::select(c, mi, bi, self.loc))
+                .result(0).unwrap().into();
+            self.store_var(&vb, env, bv_name, nbv, &f32t);
+            self.store_var(&vb, env, bi_name, nbi, &i64t);
+            vb.append_operation(scf::r#yield(&[], self.loc));
+        }
+        let mut vregion = Region::new();
+        vregion.append_block(vb);
+        block.append_operation(scf::r#for(zero_idx, trip_idx, one_idx, vregion, self.loc));
+
+        let scaled: Value<'c, '_> = block.append_operation(arith::muli(trip, four, self.loc))
+            .result(0).unwrap().into();
+        let rem_start: Value<'c, '_> = block.append_operation(arith::addi(s, scaled, self.loc))
+            .result(0).unwrap().into();
+        let rem_start_idx = self.index_cast(block, rem_start, true);
+        let end_idx = self.index_cast(block, e, true);
+        let rb = Block::new(&[(self.index_ty(), self.loc)]);
+        {
+            let iv = self.index_cast(&rb, rb.argument(0).unwrap().into(), false);
+            self.store_var(&rb, env, name, iv, &i64t);
+            self.stmts(&rb, env, body);
+            rb.append_operation(scf::r#yield(&[], self.loc));
+        }
+        let mut rregion = Region::new();
+        rregion.append_block(rb);
+        block.append_operation(scf::r#for(rem_start_idx, end_idx, one_idx, rregion, self.loc));
+    }
+
     fn expr<'a, 'b>(
         &self,
         block: &'b Block<'c>,
@@ -843,7 +947,7 @@ impl<'c> Lowering<'c> {
                 let lhs = self.expr(block, env, a);
                 let rhs = self.expr(block, env, b);
                 let p = if is_float_cmp(*pred) {
-                    arith::CmpfPredicate::Olt as i64
+                    float_cmp_pred(*pred) as i64
                 } else {
                     int_cmp_pred(*pred) as i64
                 };
@@ -1138,6 +1242,52 @@ impl<'c> Lowering<'c> {
     }
 }
 
+fn argmax_reduction<'a>(body: &'a [Stmt], iv: &str) -> Option<(&'a str, &'a str, &'a Expr)> {
+    if body.len() != 1 {
+        return None;
+    }
+    let f32t = Ty::Float { bits: 32 };
+    let Stmt::If { cond, then, els } = &body[0] else { return None };
+    if !els.is_empty() || then.len() != 2 {
+        return None;
+    }
+    let ExprKind::Cmp(CmpOp::FGt, lhs, rhs) = &cond.kind else { return None };
+    let ExprKind::Load { elem, ptr, idx, len: None } = &lhs.kind else { return None };
+    if *elem != f32t || !matches!(&idx.kind, ExprKind::Var(n) if n == iv) {
+        return None;
+    }
+    let ExprKind::Var(bv) = &rhs.kind else { return None };
+    let ExprKind::Var(ptr_name) = &ptr.kind else { return None };
+    let mut bi: Option<&str> = None;
+    let mut seen_bv = false;
+    for stmt in then {
+        let Stmt::Set { name, expr } = stmt else { return None };
+        if name == bv && !seen_bv {
+            let ExprKind::Load { elem: e2, ptr: p2, idx: i2, len: None } = &expr.kind else {
+                return None;
+            };
+            if *e2 != f32t
+                || !matches!(&p2.kind, ExprKind::Var(n) if n == ptr_name)
+                || !matches!(&i2.kind, ExprKind::Var(n) if n == iv)
+            {
+                return None;
+            }
+            seen_bv = true;
+        } else if bi.is_none() && name != bv {
+            if !matches!(&expr.kind, ExprKind::Var(n) if n == iv) {
+                return None;
+            }
+            bi = Some(name.as_str());
+        } else {
+            return None;
+        }
+    }
+    if !seen_bv {
+        return None;
+    }
+    Some((bv.as_str(), bi?, ptr.as_ref()))
+}
+
 fn scan_reduction<'a>(body: &'a [Stmt], iv: &str) -> Option<(&'a str, &'a Expr, &'a Expr)> {
     if body.len() != 3 {
         return None;
@@ -1222,6 +1372,18 @@ fn collect_locals(stmts: &[Stmt], out: &mut Vec<(String, Ty)>, seen: &mut HashSe
 
 fn is_float_cmp(op: CmpOp) -> bool {
     matches!(op, CmpOp::FLt | CmpOp::FLe | CmpOp::FGt | CmpOp::FGe | CmpOp::FEq | CmpOp::FNe)
+}
+
+fn float_cmp_pred(op: CmpOp) -> arith::CmpfPredicate {
+    match op {
+        CmpOp::FLt => arith::CmpfPredicate::Olt,
+        CmpOp::FLe => arith::CmpfPredicate::Ole,
+        CmpOp::FGt => arith::CmpfPredicate::Ogt,
+        CmpOp::FGe => arith::CmpfPredicate::Oge,
+        CmpOp::FEq => arith::CmpfPredicate::Oeq,
+        CmpOp::FNe => arith::CmpfPredicate::One,
+        _ => arith::CmpfPredicate::Olt,
+    }
 }
 
 fn int_cmp_pred(op: CmpOp) -> arith::CmpiPredicate {
