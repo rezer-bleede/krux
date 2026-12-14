@@ -73,3 +73,45 @@ and a loop-carried vector accumulator, reduced with `vector.reduction <add>`. Wi
 ordered intrinsic keeps strict IEEE order; with `(fastmath)` lanes are independent and reassociated,
 which is the only mode that beats the backend's scalar codegen. GPU placement and Cranelift remain
 out of scope: the brief mandates MLIR/LLVM only and defines no GPU target.
+
+## D15 — Fair benchmark rules (M6)
+All three implementations are timed on the same LLVM 23 backend (C objects compiled with
+LLVM 23 clang, linked by the system driver), single-threaded, from identical naive loop
+sources. C `restrict` mirrors Krux's declared `noalias`; checksums must match exactly except
+where a kernel declares `(fastmath)`. This retracts the M5 dot claim (~4×): it compared
+declared-fastmath Krux against strict baselines built with an older clang. Under matched
+licenses the same source ties.
+
+## D16 — Declared noalias emission (M6)
+`(ptr T noalias)` parameters are emitted as LLVM `noalias` argument attributes (`arg_attrs`),
+so backend alias analysis can use the declared fact. `mayalias` parameters get none. This is
+what lets the backend vectorize the stencil and the interchanged matmul inner loop.
+
+## D17 — Reduction interchange (M6)
+`opt.rs` recognizes `for j { s=0; for k { s += A[k,i]*B[k,j] }; C[i,j]=s }` and rewrites it to
+zero-init + `for i { for k { av=A[k,i]; for j { C[i,j] += av*B[k,j] } } }`. Gates: all bases
+declared `noalias` and pairwise distinct, A-index independent of `j`, C-index affine in `j`
+with coefficient 1, duplicated bound/index expressions pure. Each output still adds its `k`
+terms in ascending order, so results are bit-identical. LLVM does not perform this
+transformation on the naive nest.
+
+## D18 — Vector scan (M6)
+`(schedule (scan N) (fastmath))` lowers an exclusive prefix sum to a Hillis-Steele vector scan
+plus scalar tail; reassociation is the declared fact, and the C baseline receives the
+equivalent `#pragma clang fp reassociate(on)`. Lane shifts are built from
+`llvm.extractelement`/`insertelement`: `vector.shuffle`'s mask is an op property in MLIR 23
+(and in 17), which melior 0.16's builder cannot set. KXIR v4 added the `scan` schedule field.
+
+## D19 — Block argmax (M6)
+The lowering recognizes a first-index argmax loop (`if (a[i] > bv) { bv = a[i]; bi = i; }`)
+and lowers it to 4-wide blocks: block-local first maximum with strict `>`, merged into the
+running best with strict `>`, `arith.select` instead of branches. Blocks ascend and ties keep
+the earlier index, so the result matches the scalar loop exactly, including NaN behavior.
+Also fixed: float comparisons previously all lowered to `olt` regardless of predicate.
+
+## D20 — Convolution channel blocking (M7)
+`opt.rs` recognizes a convolution-shaped reduction nest and blocks the output-channel loop by
+8 with eight accumulators sharing one input load. Gates mirror D17 plus: channel start/end/step
+are literals with trip count divisible by 8, the weight and output indices are affine in the
+channel with coefficient 1, and the input index is channel-invariant. Per-output summation
+order is unchanged, so results are bit-identical.

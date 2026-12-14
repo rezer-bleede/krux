@@ -33,9 +33,15 @@ python3 bench/run.py
 - M2: effect enforcement, linear owned pointers, bounds/ownership facts.
 - M3: `kruxc verify` interval proofs for unchecked bounds.
 - M4: `(schedule (unroll N) (fastmath))` facts driving final codegen flags.
-- M5: SIMD reductions via `(schedule (vectorize N) (fastmath))`; dot is ~4× faster than both
-  baselines with declared reassociation. GPU/Cranelift deferred (MLIR/LLVM-only brief).
-  See `docs/milestones/m5.md`.
+- M5: SIMD reductions via `(schedule (vectorize N) (fastmath))`. GPU/Cranelift deferred
+  (MLIR/LLVM-only brief). See `docs/milestones/m5.md` (numbers superseded by M6/M7).
+- M6: fair benchmarks (same LLVM 23 backend for C, `restrict` bindings, strict checksums).
+  Declared `noalias` is emitted as LLVM argument attributes; a reduction-interchange pass
+  makes matmul ~14× faster than the baselines, bit-exact. `(schedule (scan N) (fastmath))`
+  lowers prefix sums to a vector exclusive scan (~3.5×, declared reassociation); a block
+  argmax lowering gives ~3.6×, bit-exact. See `docs/milestones/m6.md`.
+- M7: output-channel blocking pass for convolution-shaped reductions (~7.8× vs baselines,
+  bit-exact). See `docs/milestones/m7.md`.
 
 Requires Rust stable (rustup) and Homebrew LLVM/MLIR 17 to build melior. To get Rust-parity codegen,
 point `KRUX_LLVM_PREFIX` at an LLVM 23 install; `bench/run.py` auto-detects

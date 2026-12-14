@@ -89,7 +89,11 @@ KIR → MLIR (`func`, `arith`, `scf`, `cf`, `llvm`) via melior → `mlir-opt` ve
 convert-to-llvm → `mlir-translate --mlir-to-llvmir` → clang. Facts are retained in KIR; the MLIR
 lowering emits alignment/no-wrap attributes where MLIR models them. M4 schedule facts
 `(schedule (unroll N) (fastmath))` drive the final clang invocation (`-mllvm` unroll flags,
-`-ffast-math`) instead of a custom code generator.
+`-ffast-math`) instead of a custom code generator. Declared `(ptr T noalias)` parameters are
+emitted as LLVM `noalias` argument attributes. Semantics-preserving loop transformations in
+`opt.rs` (reduction interchange, convolution output-channel blocking) run on KIR before
+lowering; both are gated on declared `noalias` bases and affine index facts, and both keep
+every output's reduction order, so results stay bit-identical.
 
 ## 7. Status and open questions
 
@@ -101,5 +105,11 @@ lowering emits alignment/no-wrap attributes where MLIR models them. M4 schedule 
   without it, an ordered reduction preserves exact IEEE summation order. GPU placement and a
   Cranelift debug path remain unimplemented: the brief forbids a second code generator and defines
   no GPU target.
+* M6/M7: `(schedule (scan N) (fastmath))` lowers an exclusive prefix sum to a vector
+  Hillis-Steele scan (shifted lanes built from `llvm.extractelement`/`insertelement`, since
+  `vector.shuffle`'s mask is an op property melior cannot set under MLIR 17) plus a scalar
+  tail. The lowering also recognizes a first-index argmax loop and lowers it to a 4-wide
+  block argmax with strict-`>` selects, preserving tie-breaking exactly. KXIR v4 added the
+  `scan` schedule field.
 * Future verifier work: richer refinement predicates and an SMT backend; per-loop transform-dialect
   schedules instead of the current function-wide backend flags.
