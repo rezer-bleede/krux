@@ -2,7 +2,6 @@
 """Build and time krux vs C vs Rust kernels. Standard library only."""
 import os
 import pathlib
-import re
 import statistics
 import subprocess
 import sys
@@ -10,8 +9,6 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCH = ROOT / "bench"
 BUILD = BENCH / "build"
-LLVM = pathlib.Path("/opt/homebrew/opt/llvm/bin")
-CLANG = "/usr/bin/clang"
 KRUXC = ROOT / "target/debug/kruxc"
 _PREFIX = os.environ.get("KRUX_LLVM_PREFIX") or next(
     (p for p in (str(pathlib.Path.home() / ".local/opt/llvm-23.1.5"), "/opt/homebrew/opt/llvm@23")
@@ -19,6 +16,11 @@ _PREFIX = os.environ.get("KRUX_LLVM_PREFIX") or next(
     "/opt/homebrew/opt/llvm",
 )
 KRUX_ENV = {**os.environ, "KRUX_LLVM_PREFIX": _PREFIX}
+# C uses the same LLVM backend as Krux. Its driver still links with the system
+# clang: LLVM 23's driver cannot link on this macOS host.
+CC = pathlib.Path(_PREFIX) / "bin" / "clang"
+LD = "/usr/bin/clang"
+SDK = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
 KERNELS = ["dot", "matmul", "prefix", "stencil", "histogram"]
 REPS = {"dot": 8, "matmul": 3, "prefix": 8, "stencil": 8, "histogram": 4}
 RUNS = 5
@@ -36,7 +38,8 @@ def build():
         obj = BUILD / f"{k}_krux.o"
         sh([KRUXC, "build", "--object", BENCH / f"kernels/{k}.kx", "-o", obj], env=KRUX_ENV)
         krux_objs.append(obj)
-    sh([CLANG, "-O3", "-march=native", "-c", BENCH / "baseline_c/kernels.c", "-o", BUILD / "c_kernels.o"])
+    sh([CC, "-O3", "-march=native", "-ffp-contract=off", "-isysroot", SDK,
+        "-c", BENCH / "baseline_c/kernels.c", "-o", BUILD / "c_kernels.o"])
     sh(["rustc", "-O", "-C", "target-cpu=native", "--crate-type", "staticlib",
         BENCH / "baseline_rust/kernels.rs", "-o", BUILD / "librust_kernels.a"])
     sets = {
@@ -45,7 +48,7 @@ def build():
         "rust": [BUILD / "librust_kernels.a"],
     }
     for impl, objs in sets.items():
-        sh([CLANG, "-O3", "-march=native", BENCH / "driver.c", *objs,
+        sh([LD, "-O3", "-march=native", BENCH / "driver.c", *objs,
             "-o", BUILD / f"kernels_{impl}"])
 
 
@@ -69,6 +72,8 @@ def measure(k, impl):
 def main():
     build()
     print(f"krux backend: {_PREFIX}")
+    print(f"C backend:    {CC} ({sh([CC, '--version']).splitlines()[0]})")
+    print(f"Rust backend: {sh(['rustc', '--version']).strip()}")
     print(f"{'kernel':12} {'krux ns':>12} {'C ns':>12} {'Rust ns':>12} {'k/C':>7} {'k/R':>7}  checksum")
     rows = []
     for k in KERNELS:

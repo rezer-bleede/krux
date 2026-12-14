@@ -1,11 +1,11 @@
 //! KIR -> MLIR lowering via melior.
 
-use crate::ir::*;
+use crate::{ir::*, opt};
 use melior::{
     Context,
     dialect::{DialectRegistry, arith, cf, func, llvm, scf},
     ir::{
-        Block, Location, Module, Operation, Region, Type, Value, ValueLike,
+        Block, Identifier, Location, Module, Operation, Region, Type, Value,
         attribute::{
             Attribute, FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute, StringAttribute,
             TypeAttribute,
@@ -27,6 +27,9 @@ pub struct Lowering<'c> {
 }
 
 pub fn lower_to_mlir(program: &Program) -> Result<String, String> {
+    let mut optimized = program.clone();
+    opt::optimize(&mut optimized);
+    let program = &optimized;
     let registry = DialectRegistry::new();
     register_all_dialects(&registry);
     let context = Context::new();
@@ -215,12 +218,31 @@ impl<'c> Lowering<'c> {
 
         let mut region = Region::new();
         region.append_block(block);
+        // Declared noalias facts become LLVM argument attributes so backend alias
+        // analysis can use them. mayalias parameters get an empty dictionary.
+        let mut fn_attrs: Vec<(Identifier, Attribute)> = Vec::new();
+        if f.params.iter().any(|(_, ty)| matches!(ty, Ty::Ptr { alias: Alias::Noalias, .. })) {
+            let entries: Vec<&str> = f
+                .params
+                .iter()
+                .map(|(_, ty)| {
+                    if matches!(ty, Ty::Ptr { alias: Alias::Noalias, .. }) {
+                        "{llvm.noalias}"
+                    } else {
+                        "{}"
+                    }
+                })
+                .collect();
+            let arg_attrs = Attribute::parse(self.ctx, &format!("[{}]", entries.join(", ")))
+                .expect("valid arg_attrs");
+            fn_attrs.push((Identifier::new(self.ctx, "arg_attrs"), arg_attrs));
+        }
         self.module.body().append_operation(func::func(
             self.ctx,
             StringAttribute::new(self.ctx, &f.name),
             TypeAttribute::new(fn_type),
             region,
-            &[],
+            &fn_attrs,
             self.loc,
         ));
         Ok(())

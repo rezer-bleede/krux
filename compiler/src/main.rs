@@ -1,6 +1,7 @@
 mod codec;
 mod ir;
 mod lower;
+mod opt;
 mod sexpr;
 mod verify;
 
@@ -374,5 +375,46 @@ mod tests {
         assert!(mlir.contains("dense<") && mlir.contains("vector<4xf32>"), "{mlir}");
         let llvm = mlir_and_llvm(&p).unwrap().1;
         assert!(llvm.contains("llvm.vector.reduce.fadd"), "{llvm}");
+    }
+
+    #[test]
+    fn m6_noalias_argument_attributes() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut p = parse_path(&format!("{root}/../bench/kernels/matmul.kx"));
+        ir::check(&mut p).unwrap();
+        let mlir = lower::lower_to_mlir(&p).unwrap();
+        assert!(mlir.contains("llvm.noalias"), "{mlir}");
+        let llvm = mlir_and_llvm(&p).unwrap().1;
+        assert!(llvm.contains("ptr noalias"), "{llvm}");
+    }
+
+    #[test]
+    fn m6_reduction_interchange() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut p = parse_path(&format!("{root}/../bench/kernels/matmul.kx"));
+        ir::check(&mut p).unwrap();
+        let before = p.clone();
+        opt::optimize(&mut p);
+        assert_ne!(p, before, "interchange must fire on the benchmark matmul");
+        let ir::Stmt::For { body, .. } = &p.functions[0].body[0] else {
+            panic!("expected outer i loop");
+        };
+        assert!(matches!(body[0], ir::Stmt::For { .. }), "zero-init loop missing");
+        assert!(
+            matches!(&body[1], ir::Stmt::For { name, .. } if name == "k"),
+            "interchanged k loop missing"
+        );
+        let ir::Stmt::For { body: kbody, .. } = &body[1] else { unreachable!() };
+        assert!(matches!(kbody[0], ir::Stmt::Var { .. }), "hoisted A load missing");
+        assert!(matches!(kbody[1], ir::Stmt::For { .. }), "inner j loop missing");
+        // A mayalias output must block the transform.
+        let mut bad = before;
+        bad.functions[0].params[2].1 = ir::Ty::Ptr {
+            inner: Box::new(ir::Ty::Float { bits: 32 }),
+            alias: ir::Alias::Mayalias,
+        };
+        let unchanged = bad.clone();
+        opt::optimize(&mut bad);
+        assert_eq!(bad, unchanged, "mayalias output must not be interchanged");
     }
 }
