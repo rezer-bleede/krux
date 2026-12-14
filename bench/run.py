@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build and time krux vs C vs Rust kernels. Standard library only."""
+import os
 import pathlib
 import re
 import statistics
@@ -12,6 +13,12 @@ BUILD = BENCH / "build"
 LLVM = pathlib.Path("/opt/homebrew/opt/llvm/bin")
 CLANG = "/usr/bin/clang"
 KRUXC = ROOT / "target/debug/kruxc"
+_PREFIX = os.environ.get("KRUX_LLVM_PREFIX") or next(
+    (p for p in (str(pathlib.Path.home() / ".local/opt/llvm-23.1.5"), "/opt/homebrew/opt/llvm@23")
+     if (pathlib.Path(p) / "bin/mlir-opt").exists()),
+    "/opt/homebrew/opt/llvm",
+)
+KRUX_ENV = {**os.environ, "KRUX_LLVM_PREFIX": _PREFIX}
 KERNELS = ["dot", "matmul", "prefix", "stencil", "histogram"]
 REPS = {"dot": 8, "matmul": 3, "prefix": 8, "stencil": 8, "histogram": 4}
 RUNS = 5
@@ -27,7 +34,7 @@ def build():
     krux_objs = []
     for k in KERNELS:
         obj = BUILD / f"{k}_krux.o"
-        sh([KRUXC, "build", "--object", BENCH / f"kernels/{k}.kx", "-o", obj])
+        sh([KRUXC, "build", "--object", BENCH / f"kernels/{k}.kx", "-o", obj], env=KRUX_ENV)
         krux_objs.append(obj)
     sh([CLANG, "-O3", "-march=native", "-c", BENCH / "baseline_c/kernels.c", "-o", BUILD / "c_kernels.o"])
     sh(["rustc", "-O", "-C", "target-cpu=native", "--crate-type", "staticlib",
@@ -54,6 +61,7 @@ def measure(k, impl):
 
 def main():
     build()
+    print(f"krux backend: {_PREFIX}")
     print(f"{'kernel':12} {'krux ns':>12} {'C ns':>12} {'Rust ns':>12} {'k/C':>7} {'k/R':>7}  checksum")
     rows = []
     for k in KERNELS:

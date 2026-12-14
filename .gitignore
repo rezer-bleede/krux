@@ -5,3 +5,5 @@ bench/build/
 *.ll
 *.mlir
 *.kxir
+__pycache__/
+*.pyc

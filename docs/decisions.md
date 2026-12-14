@@ -30,10 +30,12 @@ verified later.
 Struct field offsets, size and alignment are explicit and validated. Arrays are contiguous in M0.
 
 ## D7 — Toolchain
-Rust stable 1.100 via rustup. LLVM/MLIR 17 (Homebrew). Krux objects are compiled by clang 17;
-C baselines and the shared driver are compiled by Apple clang (Homebrew clang lacks SDK detection
-on this host). This is a fairness caveat in the M0 report. `.cargo/config.toml` pins the MLIR
-prefix env vars.
+Rust stable 1.100 via rustup. Building melior 0.16 needs LLVM/MLIR 17 (Homebrew), pinned by
+`.cargo/config.toml`. Running `kruxc` accepts a `KRUX_LLVM_PREFIX` override: benchmarks use a
+prebuilt LLVM 23.1.5 at `~/.local/opt/llvm-23.1.5` because MLIR 23 still accepts the IR melior 0.16
+emits, and its backend matches rustc's. C baselines and the shared driver are compiled by Apple
+clang (Homebrew clang lacks SDK detection on this host); that older backend is a fairness caveat,
+documented in `docs/milestones/m0.md`. No compiler API rewrite needed for the upgrade.
 
 ## D8 — Benchmarks
 Five kernels (dot, matmul, prefix sum, stencil, histogram), C and Rust baselines, shared C driver,

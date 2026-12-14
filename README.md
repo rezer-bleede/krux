@@ -24,4 +24,7 @@ cargo test
 python3 bench/run.py
 ```
 
-Requires Rust stable (rustup) and Homebrew LLVM/MLIR 17. See `docs/decisions.md` for why.
+Requires Rust stable (rustup) and Homebrew LLVM/MLIR 17 to build melior. To get Rust-parity codegen,
+point `KRUX_LLVM_PREFIX` at an LLVM 23 install; `bench/run.py` auto-detects
+`~/.local/opt/llvm-23.1.5` and falls back to Homebrew LLVM 17. See `docs/decisions.md` and
+`docs/milestones/m0.md` for the measured effect.
